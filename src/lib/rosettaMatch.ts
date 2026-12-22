@@ -94,9 +94,12 @@ export function structureList(index: ElementIndex | null): string {
 }
 
 export const NDA_CONVENTIONS = `NDA conventions:
-- Every NDA structure starts with the same core elements: subjectkey (the GUID), src_subject_id (the study's own participant or record ID), interview_date (date of the visit or assessment), interview_age (age, stored in months) and sex (sex at birth).
-- General participant facts (race, ethnic_group, phenotype, education, employment, handedness, site, visit, treatment group) belong to ${SUBJECT_STRUCTURE}, "Research Subject". It is the standard home for the core elements and these facts, so put it first. Use another demographics structure only for a fact it does not have.
+- Every NDA structure starts with the same core elements: subjectkey (the GUID), src_subject_id (the study's own participant or record ID), interview_date (date of the visit or assessment), interview_age (age, stored in months) and sex (sex at birth). Every structure has them, so a study or record ID, a visit date, an age or a sex always maps to these, not to a similarly named copy.
+- General participant facts (race, ethnic_group, phenotype, education, employment, handedness, site, visit, treatment group) belong to ${SUBJECT_STRUCTURE}, "Research Subject".
 - Questionnaire items belong to the structure for that questionnaire.`;
+
+/** For choosing a structure. Left out once a structure has been chosen, so it cannot overrule the choice. */
+export const DEFAULT_STRUCTURE_RULE = `- ${SUBJECT_STRUCTURE} is the standard home for the core elements and participant facts, so put it first. Use another demographics structure only for a fact it does not have.`;
 
 // --- Candidates -------------------------------------------------------------------------
 
@@ -110,6 +113,8 @@ export interface Candidates {
   elements: DictionaryElement[];
   structures: DictionaryStructure[];
   index: ElementIndex | null;
+  /** Name patterns of the questionnaire versions that answer most rows, plainest first. */
+  versions: string[];
 }
 
 export async function loadStructures(index: ElementIndex | null, names: string[]): Promise<DictionaryStructure[]> {
@@ -123,13 +128,13 @@ const MAX_VERSION_ITEMS = 30;
 /**
  * Large structures often hold several versions of one questionnaire (audit1,
  * baudit1, audit_q1). Returns every item of the versions that answer the most
- * rows, so the model can use a single version for the whole set.
+ * rows, plainest first, so the model can use a single version for the whole set.
  */
 function sharedVersions(
   structure: DictionaryStructure,
   search: (text: string, count: number) => DictionaryElement[],
   requests: CandidateRequest[]
-): DictionaryElement[] {
+): Array<{ name: string; elements: DictionaryElement[] }> {
   const versionOf = (el: DictionaryElement) => /^(.*?[a-z_])\d+[a-z]?$/i.exec(el.name)?.[1].toLowerCase();
   const rowsAnswered = new Map<string, number>();
   for (const { queries } of requests) {
@@ -138,13 +143,16 @@ function sharedVersions(
       if (version) rowsAnswered.set(version, (rowsAnswered.get(version) ?? 0) + 1);
     }
   }
-  const best = [...rowsAnswered]
-    .filter(([, rows]) => rows > 1)
-    // On a tie the shortest name is the plain version (audit1 before baudit1)
-    .sort((a, b) => b[1] - a[1] || a[0].length - b[0].length)
+  const most = Math.max(0, ...rowsAnswered.values());
+  return [...rowsAnswered]
+    .filter(([, rows]) => rows > 1 && rows >= most * 0.75)
+    // Among versions that cover the rows, the shortest name is the plain one (audit1 before baudit1)
+    .sort((a, b) => a[0].length - b[0].length || b[1] - a[1])
     .slice(0, 3)
-    .map(([version]) => version);
-  return best.flatMap((v) => structure.elements.filter((el) => versionOf(el) === v).slice(0, MAX_VERSION_ITEMS));
+    .map(([version]) => ({
+      name: `${version}1, ${version}2… in ${structure.shortName}`,
+      elements: structure.elements.filter((el) => versionOf(el) === version).slice(0, MAX_VERSION_ITEMS),
+    }));
 }
 
 /**
@@ -170,9 +178,9 @@ export async function gatherCandidates(
     if (s.elements.length <= options.wholeStructureUpTo) s.elements.forEach(add);
     return buildSearch(s.elements);
   });
-  if (requests.length > 1) {
-    structures.forEach((s, i) => sharedVersions(s, structureSearches[i], requests).forEach(add));
-  }
+  const versions =
+    requests.length > 1 ? structures.flatMap((s, i) => sharedVersions(s, structureSearches[i], requests)) : [];
+  versions.forEach((v) => v.elements.forEach(add));
 
   await mapLimit(requests, 5, async ({ queries, names }) => {
     const [guesses, ndaHits] = await Promise.all([
@@ -207,7 +215,7 @@ export async function gatherCandidates(
   const elements = await mapLimit([...keep.values()], 10, async (el) =>
     index?.elements.has(el.name.toLowerCase()) ? el : ((await fetchNdaElement(el.name)) ?? el)
   );
-  return { elements, structures, index };
+  return { elements, structures, index, versions: versions.map((v) => v.name) };
 }
 
 /** Structures holding the element, most likely first. */
@@ -249,7 +257,6 @@ export function describeCandidates(candidates: Candidates, descriptionChars = 26
 export const CHOOSING_RULES = `Choosing:
 - Match the meaning of the variable, not shared words. Ask what a researcher would store in it.
 - A general concept gets the standard element that most structures share, not a study-specific copy of it. A difference in units is fine: "age" is interview_age.
-- Participant facts: if a candidate in ndar_subject01 records the fact, it is the first match with ndar_subject01 as its structure, even where another element is worded closer.
 - Never drop or add a qualifier. Whose fact it is (participant, mother, father, sibling), which illness, which event, one item or a total score, and past or present must all agree. "Mother's education" is not the participant's education, and "race: other, specify" is not race.
 - When several elements mean the same thing, choose in this order: one in IMPACT-MH, then the most widely used, then the closest wording. A study's own copy with identical wording is not better than the standard element. This only decides between elements that mean the same; being in IMPACT-MH never makes a wrong element right.
 

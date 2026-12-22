@@ -9,6 +9,7 @@ import {
     askForJson,
     CHOOSING_RULES,
     choiceSchema,
+    DEFAULT_STRUCTURE_RULE,
     describeCandidates,
     gatherCandidates,
     listOf,
@@ -101,6 +102,7 @@ async function findSearchTargets(ctx: LlmContext, description: string): Promise<
 - structures: up to 3 structure short names likely to hold it, best first. Prefer the IMPACT-MH list below; use another NDA structure only if none there fits.
 
 ${NDA_CONVENTIONS}
+${DEFAULT_STRUCTURE_RULE}
 
 IMPACT-MH structures:
 ${structureList(index)}`,
@@ -142,8 +144,11 @@ export async function runRosettaSearch(
         system: `You match a research variable to the element of the NIMH Data Archive (NDA) data dictionary that stores it. Choose only from the numbered candidates.
 
 ${NDA_CONVENTIONS}
+${DEFAULT_STRUCTURE_RULE}
 
 ${CHOOSING_RULES}
+
+Participant facts: if a candidate in ndar_subject01 records the fact, it is the first match with ndar_subject01 as its structure, even where another element is worded closer.
 
 Return up to 6 matches, best first. For each give the candidate's number as id, the structure from its "in" list that suits this variable best, the fit, and a reason of at most 15 words.`,
         prompt: `Candidates:\n${describeCandidates(candidates)}\n\nVariable description: ${JSON.stringify(description)}`,

@@ -75,7 +75,14 @@ export const single = [
 
 const PHQ = [["phq_1", "phq9_1"], ["phq_2", "phq9_2"], ["phq_3", "phq9_3"], ["phq_4", "phq9_4"], ["phq_5", "phq9_5"], ["phq_6", "phq9_6"], ["phq_7", "phq9_7"], ["phq_8", "phq9_8"], ["phq_9", "phq9_9"]];
 
+// A file that lists NDA element names instead of descriptions, all from one structure
+const elementNames = (structure, names) => names.split(" ").map((name) => [name, [name], [structure]]);
+
 export const csvs = {
+  "element names": elementNames(
+    "demographics401",
+    "subjectkey src_subject_id interview_date interview_age sex demo_genderid ethnicity race demo_education highest_mother_edu highest_father_edu eng_primary_language eng_well demo_marital legalguardians nimh_rv_dem_13 household_income_ann nimh_rv_dem_09 phone_conn"
+  ),
   demographics: [
     ["Record ID", ["src_subject_id"], SUBJ],
     ["Date of enrollment visit", ["interview_date"], SUBJ],

@@ -1,10 +1,11 @@
 import "server-only";
-import { getElementIndex } from "./elementIndex";
+import { getElementIndex, type ElementIndex } from "./elementIndex";
 import type { LlmContext } from "./research/llm";
 import {
   askForJson,
   CHOOSING_RULES,
   choiceSchema,
+  DEFAULT_STRUCTURE_RULE,
   describeCandidates,
   gatherCandidates,
   integer,
@@ -50,11 +51,42 @@ const describeRow = ({ row, description, name, values, meaning }: CsvRow) =>
 
 const onlyText = (value: unknown, max: number) => (typeof value === "string" ? value.trim().slice(0, max) : "");
 
+/** The row's own variable name. Some files list only names, in the description column. */
+function variableName({ name, description }: CsvRow): string | undefined {
+  const value = name || description;
+  return /^\w{1,64}$/.test(value) ? value : undefined;
+}
+
+const MIN_TELLING_NAMES = 3;
+const MAX_STRUCTURES_FOR_TELLING_NAME = 20; // "sex" is in every structure, so it says nothing
+
+/**
+ * If the variable names are NDA element names, finds the structure they were taken
+ * from: the one that holds most of the names that are not found everywhere.
+ */
+function sourceStructure(index: ElementIndex | null, rows: CsvRow[]): string | null {
+  const known = rows.flatMap((r) => index?.elements.get(variableName(r)?.toLowerCase() ?? "") ?? []);
+  const telling = known.filter((el) => el.structures.length <= MAX_STRUCTURES_FOR_TELLING_NAME);
+  if (telling.length < MIN_TELLING_NAMES || telling.length < rows.length / 4) return null;
+  const counts = new Map<string, number>();
+  for (const el of telling) for (const s of el.structures) counts.set(s, (counts.get(s) ?? 0) + 1);
+  const [best, count] = [...counts].sort((a, b) => b[1] - a[1])[0];
+  return count >= telling.length * 0.6 ? best : null;
+}
+
 /** Splits groups into batches of related rows. Rows the model left out are matched without a group. */
-function toBatches(groups: unknown, rows: CsvRow[]): CsvBatch[] {
+function toBatches(groups: unknown, rows: CsvRow[], index: ElementIndex | null): CsvBatch[] {
   const waiting = new Set(rows.map((r) => r.row));
   const batches: CsvBatch[] = [];
-  const addGroup = (label: string, structures: string[], members: CsvBatch["rows"]) => {
+  const byNumber = new Map(rows.map((r) => [r.row, r]));
+  const fileSource = sourceStructure(index, rows);
+  const holdsAll = (structure: string, members: CsvRow[]) =>
+    members.every((r) => index?.elements.get(variableName(r)?.toLowerCase() ?? "")?.structures.includes(structure));
+  const addGroup = (label: string, guessed: string[], members: CsvBatch["rows"]) => {
+    const own = members.flatMap(({ row }) => byNumber.get(row) ?? []);
+    // Real element names say more about where the rows come from than the model's guess
+    const source = sourceStructure(index, own) ?? (fileSource && holdsAll(fileSource, own) ? fileSource : null);
+    const structures = source ? [source, ...guessed.filter((s) => s !== source)].slice(0, 3) : guessed;
     for (let i = 0; i < members.length; i += MAX_BATCH_ROWS) {
       batches.push({ label, structures, rows: members.slice(i, i + MAX_BATCH_ROWS) });
     }
@@ -88,6 +120,7 @@ export async function planCsv(ctx: LlmContext, rows: CsvRow[]): Promise<{ batche
 - Put every row in exactly one group.
 
 ${NDA_CONVENTIONS}
+${DEFAULT_STRUCTURE_RULE}
 
 IMPACT-MH structures:
 ${structureList(index)}`,
@@ -104,7 +137,7 @@ ${structureList(index)}`,
     maxTokens: Math.min(8192, 600 + rows.length * 75),
     deadlineMs: PLAN_DEADLINE_MS,
   });
-  return { batches: toBatches(answer?.groups, rows) };
+  return { batches: toBatches(answer?.groups, rows, index) };
 }
 
 /** Matches one batch of related rows together. */
@@ -117,7 +150,7 @@ export async function matchBatch(
   const candidates = await gatherCandidates(
     rows.map((r) => ({
       queries: [...new Set([r.meaning, r.description].filter((q): q is string => !!q))],
-      names: r.name && /^\w{1,64}$/.test(r.name) ? [r.name] : [],
+      names: variableName(r) ? [variableName(r)!] : [],
     })),
     structures,
     { perRow: 10, wholeStructureUpTo: 45 }
@@ -132,8 +165,10 @@ ${NDA_CONVENTIONS}
 ${CHOOSING_RULES}
 
 Matching a set:
-- Rows from one questionnaire should come from one structure and one version of it. A structure can hold several versions, told apart by the start of the element name (audit1, baudit1, audit_q1). Before matching any row, pick the version that covers the most rows, preferring the plain adult self-report one (shortest name pattern, such as audit1) unless the rows say otherwise. Then use it for every row, even where another version is worded slightly closer.
-- Prefer the group's likely structures, but do not force a row into them. A row that does not belong there gets its own best match, or none.
+- Rows from one questionnaire should come from one structure and one version of it. A structure can hold several versions, told apart by the start of the element name (audit1, baudit1, audit_q1). Before matching any row, pick one: the first of the "Versions found" below that is really this questionnaire and covers the rows, unless the rows say otherwise (another time frame, a parent's report). Then use it for every row, even where another version is worded slightly closer.
+- The likely structures are in order of preference. If a candidate in the first one records what the row describes, it is the first match, with that structure, even where another element is worded closer or is more standard. For a participant fact the first one does not have, use ndar_subject01 if it has it.
+- A row that is exactly a candidate's element name is that element.
+- Do not force a row into the likely structures. A row that does not belong there gets its own best match, or none.
 - Two rows should not share a first match unless they really record the same thing. Items keep the questionnaire's order.
 
 First fill in "version": the structure and element name pattern you will use for the set (for example "audit01, audit1 to audit10"), or "none" if the rows are not one questionnaire. The first match of every row that this version can answer must come from it.
@@ -144,6 +179,7 @@ ${describeCandidates(candidates, 200)}
 
 Group: ${JSON.stringify(label)}
 Likely structures: ${candidates.structures.map((s) => s.shortName).join(", ") || "unknown"}
+Versions found, plainest first: ${candidates.versions.join("; ") || "none"}
 Rows:
 ${rows.map(describeRow).join("\n")}`,
     schema: object({ version: text, rows: listOf(object({ row: integer, matches: listOf(choiceSchema) })) }),
@@ -151,11 +187,17 @@ ${rows.map(describeRow).join("\n")}`,
     deadlineMs: MATCH_DEADLINE_MS,
   });
 
+  // An element the chosen structure holds is shown there, whichever one the model named
+  const chosen = candidates.structures[0]?.shortName;
+  const inChosen = (result: RosettaResult): RosettaResult =>
+    chosen && candidates.structures[0].elements.some((el) => el.name === result.name)
+      ? { ...result, dataStructures: [chosen, ...result.dataStructures.filter((s) => s !== chosen)] }
+      : result;
   const byRow = new Map((Array.isArray(answer?.rows) ? answer.rows : []).map((r) => [r.row, r.matches]));
   return {
     rows: await Promise.all(
       rows.map(async (r) => {
-        if (answer) return { row: r.row, results: (await toResults(byRow.get(r.row), candidates)).slice(0, 3) };
+        if (answer) return { row: r.row, results: (await toResults(byRow.get(r.row), candidates)).slice(0, 3).map(inChosen) };
         // Shared candidates say nothing about one row, so search again for it alone
         const own = await gatherCandidates([{ queries: [r.meaning || r.description], names: [] }], structures, {
           perRow: 3,
