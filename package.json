@@ -9,7 +9,8 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "next lint"
+    "lint": "next lint",
+    "test:research": "node --test scripts/test-research-security.mjs"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.77.0",

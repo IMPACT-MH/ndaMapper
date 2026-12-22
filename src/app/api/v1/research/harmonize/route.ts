@@ -1,24 +1,28 @@
-import { NextRequest, NextResponse } from "next/server";
-import Anthropic from "@anthropic-ai/sdk";
-import { createErrorResponse, createOptionsResponse, CORS_HEADERS } from "@/lib/api-client";
+import type Anthropic from "@anthropic-ai/sdk";
+import { limit } from "@/lib/research/config";
+import { withResearch } from "@/lib/research/guard";
+import { createMessage, SONNET } from "@/lib/research/llm";
+import { ResearchError, researchJson } from "@/lib/research/responses";
+import { badRequest, clippedText, objectList, requiredText, shortName, textList } from "@/lib/research/validate";
 import { generateHarmonizedDataset } from "@/lib/mockDataGenerator";
-import type { HarmonizeRequest, HarmonizeResponse, ConstructGroup, DataElement } from "@/types";
+import type { HarmonizeResponse, ConstructGroup, DataElement } from "@/types";
 
 import { NDAR_SUBJECT01_FIELDS } from "@/utils/ndaConstants";
 
-export async function POST(request: NextRequest): Promise<NextResponse> {
-  if (!process.env.ANTHROPIC_API_KEY) {
-    return createErrorResponse("ANTHROPIC_API_KEY is not configured.", 503);
-  }
-
-  let body: HarmonizeRequest;
-  try { body = await request.json() as HarmonizeRequest; }
-  catch { return createErrorResponse("Invalid JSON request body", 400); }
-
-  const { question, structures } = body;
-  if (!question?.trim()) return createErrorResponse("question is required", 400);
-  if (!structures || structures.length < 2)
-    return createErrorResponse("At least two structures are required for harmonization", 400);
+export const POST = withResearch("harmonize", async (ctx, body) => {
+  const question = requiredText(body, "question", limit("RESEARCH_MAX_QUESTION_CHARS"));
+  const structures = objectList(body.structures, "structures", limit("RESEARCH_MAX_STRUCTURES")).map((s) => ({
+    shortName: shortName(s.shortName),
+    title: clippedText(s.title, "title", 200),
+    sites: textList(s.sites, "sites", 100),
+    dataElements: objectList(s.dataElements, "dataElements", 5000).map((el): DataElement => ({
+      name: shortName(el.name, "element name"),
+      type: clippedText(el.type, "element type", 64),
+      description: clippedText(el.description, "element description", 300),
+      valueRange: clippedText(el.valueRange, "element valueRange", 300),
+    })),
+  }));
+  if (structures.length < 2) throw badRequest("At least two structures are required for harmonization.");
 
   // Build {shortName}_{elementName} → DataElement map for value generation
   const elementsByKey = new Map<string, DataElement>();
@@ -41,8 +45,6 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     })),
     totalElements: s.dataElements?.length ?? 0,
   }));
-
-  const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
 
   const buildCrosswalkTool: Anthropic.Tool = {
     name: "build_crosswalk",
@@ -86,8 +88,8 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   let reasoning = "";
 
   try {
-    const message = await client.messages.create({
-      model: "claude-sonnet-4-6",
+    const message = await createMessage(ctx, {
+      model: SONNET,
       max_tokens: 4096,
       tools: [buildCrosswalkTool],
       tool_choice: { type: "tool", name: "build_crosswalk" },
@@ -102,9 +104,9 @@ Harmonize data elements across ${structures.length} instruments. For each constr
 - Do NOT include universal administrative fields (subjectkey, src_subject_id, interview_age, interview_date, sex) — these appear in every NDA structure and are not meaningful cross-instrument constructs
 
 Instruments and elements:
-${JSON.stringify(instrumentSummary, null, 2)}`,
+${JSON.stringify(instrumentSummary)}`,
       }],
-    });
+    }, 90_000);
 
     const toolBlock = message.content.find((b) => b.type === "tool_use");
     if (!toolBlock || toolBlock.type !== "tool_use") throw new Error("No tool_use block in response");
@@ -137,16 +139,13 @@ ${JSON.stringify(instrumentSummary, null, 2)}`,
       .filter((c) => new Set(c.mappings.map((m) => m.shortName)).size >= 2);
 
   } catch (err) {
+    if (err instanceof ResearchError) throw err;
     console.error("LLM harmonize error:", err);
-    return createErrorResponse("Failed to build crosswalk", 500, err instanceof Error ? err.message : String(err));
+    throw new ResearchError(502, "upstream_error", "Failed to build crosswalk. Please try again.");
   }
 
   const harmonizedDataset = generateHarmonizedDataset(constructs, elementsByKey, 50);
 
   const responseBody: HarmonizeResponse = { constructs, summary, reasoning, harmonizedDataset };
-  return NextResponse.json(responseBody, { headers: CORS_HEADERS });
-}
-
-export async function OPTIONS(): Promise<NextResponse> {
-  return createOptionsResponse();
-}
+  return researchJson(responseBody);
+});

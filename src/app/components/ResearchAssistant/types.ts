@@ -8,6 +8,8 @@ import type {
     ElementHarmonizeResponse,
 } from "@/types";
 
+import type { ResearchSessionState } from "@/hooks/useResearchSession";
+
 export type Phase =
     | "idle"
     | "suggesting"
@@ -31,7 +33,7 @@ export type PhaseAction =
     | { type: "ELEMENT_HARMONIZE_START" }
     | { type: "ELEMENT_HARMONIZE_DONE" }
     | { type: "ERROR" }
-    | { type: "DISMISS_ERROR" }
+    | { type: "DISMISS_ERROR"; hasResults: boolean }
     | { type: "RESET" };
 
 export function phaseReducer(state: Phase, action: PhaseAction): Phase {
@@ -47,7 +49,7 @@ export function phaseReducer(state: Phase, action: PhaseAction): Phase {
         case "ELEMENT_HARMONIZE_START": return "element-harmonizing";
         case "ELEMENT_HARMONIZE_DONE": return "complete";
         case "ERROR":                  return "error";
-        case "DISMISS_ERROR":          return "idle";
+        case "DISMISS_ERROR":          return action.hasResults ? "selecting" : "idle";
         case "RESET":                  return "idle";
         default:                       return state;
     }
@@ -77,6 +79,7 @@ export interface MergedDataset {
 }
 
 export interface Props {
+    session: ResearchSessionState;
     databaseStructures: string[];
     databaseSites: string[];
     databaseFilterEnabled: boolean;

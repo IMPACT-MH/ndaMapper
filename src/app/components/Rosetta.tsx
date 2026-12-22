@@ -14,11 +14,33 @@ import {
     Trash2,
 } from "lucide-react";
 import { parseCSV } from "@/utils/csvUtils";
+import { abortableDelay, describeError, ResearchApiError, researchFetch } from "@/lib/researchClient";
+import type { ResearchSessionState } from "@/hooks/useResearchSession";
+import AccessCodePanel from "./AccessCodePanel";
 import type { RosettaResult } from "@/app/api/v1/research/rosetta/route";
 import type { OmapResult } from "@/app/api/v1/research/rosetta/omap/route";
 import type { RdocResult } from "@/app/api/v1/research/rosetta/rdoc/route";
 
+const MAX_RATE_LIMIT_WAITS = 5;
+
+// These would fail every remaining row, so the batch stops instead
+const BATCH_STOP_CODES = new Set<string>([
+    "auth_required",
+    "budget_exhausted",
+    "not_configured",
+    "provider_unavailable",
+    "route_disabled",
+    "rate_limited",
+]);
+
+const SOURCES = [
+    { id: "nda", route: "rosetta" },
+    { id: "omap", route: "rosetta/omap" },
+    { id: "rdoc", route: "rosetta/rdoc" },
+] as const;
+
 interface RosettaProps {
+    session: ResearchSessionState;
     databaseStructures: string[];
     databaseElementNames: Set<string>;
     loadingDatabaseStructures: boolean;
@@ -410,6 +432,7 @@ function RdocResultCard({
 }
 
 export default function Rosetta({
+    session,
     databaseStructures,
     databaseElementNames,
     loadingDatabaseStructures,
@@ -439,6 +462,10 @@ export default function Rosetta({
     const [rdocBatchState, setRdocBatchState] = useState<Record<number, RowState>>({});
     const [expandedRows, setExpandedRows] = useState<Set<number>>(new Set());
     const [batchProcessing, setBatchProcessing] = useState(false);
+    const [batchMessage, setBatchMessage] = useState<string | null>(null);
+    const batchAbortRef = useRef<AbortController | null>(null);
+    const rowAbortRef = useRef(new AbortController()); // single-row searches
+    const maxDescriptionChars = session.status?.maxDescriptionChars ?? 1000;
     const [selections, setSelections] = useState<Record<number, RosettaResult>>({});
     const [omapSelections, setOmapSelections] = useState<Record<number, OmapResult>>({});
     const [rdocSelections, setRdocSelections] = useState<Record<number, RdocResult>>({});
@@ -451,7 +478,35 @@ export default function Rosetta({
     const activeBatchState = sourceMode === "nda" ? ndaBatchState : sourceMode === "omap" ? omapBatchState : rdocBatchState;
     const setActiveBatchState = sourceMode === "nda" ? setNdaBatchState : sourceMode === "omap" ? setOmapBatchState : setRdocBatchState;
 
+    const unfinishedRows = csvRows.map((_, i) => i)
+        .filter((i) => activeBatchState[i]?.status !== "done" && csvRows[i].length <= maxDescriptionChars);
+    const tooLongCount = csvRows.filter((row) => row.length > maxDescriptionChars).length;
+
+    const hasDoneRows = csvRows.some((_, i) => activeBatchState[i]?.status === "done");
+    const canContinue = hasDoneRows && unfinishedRows.length > 0;
+
+    /** Stops every CSV search and disowns it, so it cannot write into cleared state. */
+    const discardBatch = useCallback(() => {
+        rowAbortRef.current.abort();
+        rowAbortRef.current = new AbortController();
+        const running = batchAbortRef.current;
+        batchAbortRef.current = null;
+        running?.abort();
+        setBatchMessage(null);
+    }, []);
+
+    useEffect(() => () => discardBatch(), [discardBatch]);
+
+    // Leave a source that has been switched off on the server
+    const { status: sessionStatus } = session;
+    useEffect(() => {
+        if (!sessionStatus || batchProcessing) return;
+        const enabled = SOURCES.filter((s) => sessionStatus.enabledRoutes.includes(s.route));
+        if (enabled.length > 0 && !enabled.some((s) => s.id === sourceMode)) setSourceMode(enabled[0].id);
+    }, [sessionStatus, batchProcessing, sourceMode]);
+
     const clearAll = useCallback(() => {
+        discardBatch();
         setQuery("");
         setSingleResult(null);
         setSingleOmapResult(null);
@@ -470,7 +525,7 @@ export default function Rosetta({
         if (fileInputRef.current) fileInputRef.current.value = "";
         try { localStorage.removeItem(STORAGE_KEY); } catch { /* SSR */ }
         // SOURCE_MODE_KEY is intentionally preserved
-    }, []);
+    }, [discardBatch]);
 
     // Restore from localStorage after first client render
     useEffect(() => {
@@ -542,13 +597,8 @@ export default function Rosetta({
         ];
     };
 
-    const runNdaSearch = async (description: string, exclude: string[] = []) => {
-        const res = await fetch("/api/v1/research/rosetta", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ description, databaseStructures, exclude }),
-        });
-        if (!res.ok) throw new Error(`Search failed: ${res.status}`);
+    const runNdaSearch = async (description: string, exclude: string[] = [], signal?: AbortSignal) => {
+        const res = await researchFetch("rosetta", { description, exclude: exclude.slice(-200) }, signal);
         return res.json() as Promise<{
             results: RosettaResult[];
             searchTerms: string[];
@@ -556,26 +606,16 @@ export default function Rosetta({
         }>;
     };
 
-    const runOmapSearchClient = async (description: string, excludeIds: number[] = []) => {
-        const res = await fetch("/api/v1/research/rosetta/omap", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ description, exclude: excludeIds }),
-        });
-        if (!res.ok) throw new Error(`Search failed: ${res.status}`);
+    const runOmapSearchClient = async (description: string, excludeIds: number[] = [], signal?: AbortSignal) => {
+        const res = await researchFetch("rosetta/omap", { description, exclude: excludeIds.slice(-200) }, signal);
         return res.json() as Promise<{
             results: OmapResult[];
             searchTerms: string[];
         }>;
     };
 
-    const runRdocSearchClient = async (description: string, excludeIds: string[] = []) => {
-        const res = await fetch("/api/v1/research/rosetta/rdoc", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ description, exclude: excludeIds }),
-        });
-        if (!res.ok) throw new Error(`Search failed: ${res.status}`);
+    const runRdocSearchClient = async (description: string, excludeIds: string[] = [], signal?: AbortSignal) => {
+        const res = await researchFetch("rosetta/rdoc", { description, exclude: excludeIds.slice(-200) }, signal);
         return res.json() as Promise<{
             results: RdocResult[];
             searchTerms: string[];
@@ -584,7 +624,7 @@ export default function Rosetta({
 
     const handleSearch = async () => {
         const trimmed = query.trim();
-        if (!trimmed) return;
+        if (!trimmed || session.locked) return;
         setIsSearching(true);
         setSingleError(null);
         if (sourceMode === "omap") setSingleOmapResult(null);
@@ -602,7 +642,7 @@ export default function Rosetta({
                 setSingleResult({ rawResults: data.results, searchTerms: data.searchTerms });
             }
         } catch (err) {
-            setSingleError(err instanceof Error ? err.message : "Search failed");
+            setSingleError(describeError(err));
         } finally {
             setIsSearching(false);
         }
@@ -611,6 +651,7 @@ export default function Rosetta({
     const handleFileUpload = (file: File) => {
         const reader = new FileReader();
         reader.onload = (e) => {
+            discardBatch();
             const text = e.target?.result as string;
             const rows = parseCSV(text)
                 .map((row) => (row[0] ?? "").trim())
@@ -742,59 +783,103 @@ export default function Rosetta({
         downloadFile("rosetta-mapping.json", JSON.stringify(data, null, 2), "application/json");
     };
 
-    const handleBatchProcess = async () => {
-        if (csvRows.length === 0 || batchProcessing) return;
-        // Capture mode at start — navigation is locked during processing
-        const mode = sourceMode;
-        const setBS = mode === "nda" ? setNdaBatchState : mode === "omap" ? setOmapBatchState : setRdocBatchState;
-        setBatchProcessing(true);
-        if (mode === "omap") setOmapSelections({});
-        else if (mode === "rdoc") setRdocSelections({});
-        else setSelections({});
-        setBS(Object.fromEntries(csvRows.map((_, i) => [i, { status: "loading" as const }])));
-        setExpandedRows(new Set());
-        const CONCURRENCY = 1;
-        for (let start = 0; start < csvRows.length; start += CONCURRENCY) {
-            const chunk = csvRows.slice(start, start + CONCURRENCY);
-            await Promise.all(
-                chunk.map(async (row, j) => {
-                    const i = start + j;
-                    try {
-                        if (mode === "omap") {
-                            const data = await runOmapSearchClient(row);
-                            setBS((prev) => ({
-                                ...prev,
-                                [i]: { status: "done", omapResults: data.results, searchTerms: data.searchTerms },
-                            }));
-                            if (i === 0 && data.results.length > 0)
-                                setExpandedRows((prev) => new Set([...prev, i]));
-                        } else if (mode === "rdoc") {
-                            const data = await runRdocSearchClient(row);
-                            setBS((prev) => ({
-                                ...prev,
-                                [i]: { status: "done", rdocResults: data.results, searchTerms: data.searchTerms },
-                            }));
-                            if (i === 0 && data.results.length > 0)
-                                setExpandedRows((prev) => new Set([...prev, i]));
-                        } else {
-                            const data = await runNdaSearch(row);
-                            setBS((prev) => ({
-                                ...prev,
-                                [i]: { status: "done", rawResults: data.results, searchTerms: data.searchTerms },
-                            }));
-                            if (i === 0 && data.results.length > 0)
-                                setExpandedRows((prev) => new Set([...prev, i]));
-                        }
-                    } catch {
-                        setBS((prev) => ({
-                            ...prev,
-                            [i]: { status: "error", error: "Search failed" },
-                        }));
-                    }
-                }),
-            );
+    /** Runs one description through the given source and returns its row state. */
+    const searchRow = async (
+        source: typeof sourceMode,
+        row: string,
+        signal?: AbortSignal,
+    ): Promise<RowState> => {
+        if (source === "omap") {
+            const data = await runOmapSearchClient(row, [], signal);
+            return { status: "done", omapResults: data.results, searchTerms: data.searchTerms };
         }
-        setBatchProcessing(false);
+        if (source === "rdoc") {
+            const data = await runRdocSearchClient(row, [], signal);
+            return { status: "done", rdocResults: data.results, searchTerms: data.searchTerms };
+        }
+        const data = await runNdaSearch(row, [], signal);
+        return { status: "done", rawResults: data.results, searchTerms: data.searchTerms };
+    };
+
+    const handleBatchProcess = async () => {
+        if (csvRows.length === 0 || batchProcessing || session.locked) return;
+        // Capture mode at start — navigation is locked during processing
+        const source = sourceMode;
+        const setBS = setActiveBatchState;
+        const abort = new AbortController();
+        batchAbortRef.current = abort;
+        setBatchProcessing(true);
+        setBatchMessage(null);
+
+        // Continue an unfinished batch; otherwise start over
+        const rowsToRun = canContinue
+            ? unfinishedRows
+            : csvRows.map((_, i) => i).filter((i) => csvRows[i].length <= maxDescriptionChars);
+        if (!canContinue) {
+            if (source === "omap") setOmapSelections({});
+            else if (source === "rdoc") setRdocSelections({});
+            else setSelections({});
+            setExpandedRows(new Set());
+        }
+        setBS((prev) => ({
+            ...prev,
+            ...Object.fromEntries(
+                csvRows.flatMap((row, i): Array<[number, RowState]> =>
+                    row.length > maxDescriptionChars
+                        ? [[i, { status: "error", error: "Description is too long" }]]
+                        : [],
+                ),
+            ),
+            ...Object.fromEntries(rowsToRun.map((i) => [i, { status: "loading" as const }])),
+        }));
+
+        /** Returns false when the whole batch should stop. */
+        const processRow = async (i: number): Promise<boolean> => {
+            for (let attempt = 0; ; attempt++) {
+                try {
+                    const result = await searchRow(source, csvRows[i], abort.signal);
+                    setBS((prev) => ({ ...prev, [i]: result }));
+                    const matches = result.rawResults ?? result.omapResults ?? result.rdocResults ?? [];
+                    if (i === 0 && matches.length > 0)
+                        setExpandedRows((prev) => new Set([...prev, i]));
+                    return true;
+                } catch (err) {
+                    if (abort.signal.aborted) return false;
+                    const code = err instanceof ResearchApiError ? err.code : "unknown";
+                    if (code === "rate_limited" && attempt < MAX_RATE_LIMIT_WAITS) {
+                        const waitMs = (err as ResearchApiError).retryAfterMs ?? 15_000;
+                        setBatchMessage(`Paused for the rate limit. Resuming in about ${Math.ceil(waitMs / 1000)} seconds…`);
+                        await abortableDelay(waitMs, abort.signal);
+                        if (abort.signal.aborted) return false;
+                        setBatchMessage(null);
+                        continue;
+                    }
+                    if (BATCH_STOP_CODES.has(code)) {
+                        setBatchMessage(`Batch stopped: ${describeError(err)}`);
+                        return false;
+                    }
+                    setBS((prev) => ({ ...prev, [i]: { status: "error", error: describeError(err) } }));
+                    return true;
+                }
+            }
+        };
+
+        try {
+            for (const i of rowsToRun) {
+                if (!(await processRow(i))) break;
+            }
+        } finally {
+            // Rows that were never reached go back to idle. After Clear or a new
+            // upload a different batch may own the state, so leave it alone.
+            if (batchAbortRef.current === abort) {
+                batchAbortRef.current = null;
+                setBS((prev) =>
+                    Object.fromEntries(Object.entries(prev).filter(([, v]) => v.status !== "loading")),
+                );
+                if (abort.signal.aborted) setBatchMessage("Batch cancelled. Finished rows were kept.");
+            }
+            setBatchProcessing(false);
+        }
     };
 
     const toggleRow = (i: number) => {
@@ -810,6 +895,8 @@ export default function Rosetta({
         const row = csvRows[i];
         if (!row) return;
         const mode = sourceMode;
+        const { signal } = rowAbortRef.current;
+        setBatchMessage(null);
         const setBS = mode === "nda" ? setNdaBatchState : mode === "omap" ? setOmapBatchState : setRdocBatchState;
         const currentBS = mode === "nda" ? ndaBatchState : mode === "omap" ? omapBatchState : rdocBatchState;
         setBS((prev) => ({ ...prev, [i]: { ...prev[i], status: "loading" } }));
@@ -817,12 +904,14 @@ export default function Rosetta({
             const existing = currentBS[i]?.rdocResults ?? [];
             const excludeIds = existing.map((r) => r.construct.id);
             try {
-                const data = await runRdocSearchClient(row, excludeIds);
+                const data = await runRdocSearchClient(row, excludeIds, signal);
                 setBS((prev) => ({
                     ...prev,
                     [i]: { status: "done", rdocResults: [...existing, ...data.results], searchTerms: prev[i]?.searchTerms ?? data.searchTerms },
                 }));
-            } catch {
+            } catch (err) {
+                if (signal.aborted) return;
+                setBatchMessage(describeError(err));
                 setBS((prev) => ({
                     ...prev,
                     [i]: { status: "done", rdocResults: existing, searchTerms: prev[i]?.searchTerms },
@@ -834,12 +923,14 @@ export default function Rosetta({
             const existing = currentBS[i]?.omapResults ?? [];
             const excludeIds = existing.map((r) => r.conceptId);
             try {
-                const data = await runOmapSearchClient(row, excludeIds);
+                const data = await runOmapSearchClient(row, excludeIds, signal);
                 setBS((prev) => ({
                     ...prev,
                     [i]: { status: "done", omapResults: [...existing, ...data.results], searchTerms: prev[i]?.searchTerms ?? data.searchTerms },
                 }));
-            } catch {
+            } catch (err) {
+                if (signal.aborted) return;
+                setBatchMessage(describeError(err));
                 setBS((prev) => ({
                     ...prev,
                     [i]: { status: "done", omapResults: existing, searchTerms: prev[i]?.searchTerms },
@@ -850,12 +941,14 @@ export default function Rosetta({
         const existing = currentBS[i]?.rawResults ?? [];
         const exclude = existing.map((r) => r.name);
         try {
-            const data = await runNdaSearch(row, exclude);
+            const data = await runNdaSearch(row, exclude, signal);
             setBS((prev) => ({
                 ...prev,
                 [i]: { status: "done", rawResults: [...existing, ...data.results], searchTerms: prev[i]?.searchTerms ?? data.searchTerms },
             }));
-        } catch {
+        } catch (err) {
+            if (signal.aborted) return;
+            setBatchMessage(describeError(err));
             setBS((prev) => ({
                 ...prev,
                 [i]: { status: "done", rawResults: existing, searchTerms: prev[i]?.searchTerms },
@@ -868,33 +961,20 @@ export default function Rosetta({
         if (!row) return;
         const mode = sourceMode;
         const setBS = mode === "nda" ? setNdaBatchState : mode === "omap" ? setOmapBatchState : setRdocBatchState;
+        const { signal } = rowAbortRef.current;
+        setBatchMessage(null);
         setBS((prev) => ({ ...prev, [i]: { status: "loading" } }));
         setExpandedRows((prev) => new Set([...prev, i]));
         try {
-            if (mode === "omap") {
-                const data = await runOmapSearchClient(row);
-                setBS((prev) => ({
-                    ...prev,
-                    [i]: { status: "done", omapResults: data.results, searchTerms: data.searchTerms },
-                }));
-            } else if (mode === "rdoc") {
-                const data = await runRdocSearchClient(row);
-                setBS((prev) => ({
-                    ...prev,
-                    [i]: { status: "done", rdocResults: data.results, searchTerms: data.searchTerms },
-                }));
-            } else {
-                const data = await runNdaSearch(row);
-                setBS((prev) => ({
-                    ...prev,
-                    [i]: { status: "done", rawResults: data.results, searchTerms: data.searchTerms },
-                }));
-            }
-        } catch {
+            const result = await searchRow(mode, row, signal);
+            setBS((prev) => ({ ...prev, [i]: result }));
+        } catch (err) {
+            if (signal.aborted) return;
             setBS((prev) => ({
                 ...prev,
-                [i]: { status: "error", error: "Search failed" },
+                [i]: { status: "error", error: describeError(err) },
             }));
+            setBatchMessage(describeError(err));
         }
     };
 
@@ -928,7 +1008,7 @@ export default function Rosetta({
                 </p>
                 {/* NDA / OMOP / RDoC source toggle */}
                 <div className="flex items-start gap-3 mt-3">
-                    {(["nda", "omap", "rdoc"] as const).map((m) => {
+                    {SOURCES.filter((s) => session.isRouteEnabled(s.route)).map(({ id: m }) => {
                         const labels: Record<typeof m, { short: string; sub: string }> = {
                             nda:  { short: "NDA",  sub: "NIMH Data Archive elements" },
                             omap: { short: "OMOP", sub: "OHDSI standard vocabulary (SNOMED, LOINC)" },
@@ -996,6 +1076,8 @@ export default function Rosetta({
                 </div> */}
             </div>
 
+            <AccessCodePanel session={session} />
+
             {/* Mode toggle */}
             <div className="flex gap-2 border-b border-gray-200 pb-0">
                 <button
@@ -1043,6 +1125,7 @@ export default function Rosetta({
                             className="flex-1 border border-gray-300 rounded-lg px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-400"
                             placeholder="e.g. self-reported depression severity over the past two weeks"
                             value={query}
+                            maxLength={maxDescriptionChars}
                             onChange={(e) => setQuery(e.target.value)}
                             onKeyDown={(e) => {
                                 if (e.key === "Enter") void handleSearch();
@@ -1050,7 +1133,7 @@ export default function Rosetta({
                         />
                         <button
                             onClick={() => void handleSearch()}
-                            disabled={isSearching || !query.trim()}
+                            disabled={isSearching || session.locked || !query.trim()}
                             className="px-5 py-2.5 bg-indigo-600 text-white text-sm font-medium rounded-lg hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2"
                         >
                             {isSearching ? (
@@ -1230,6 +1313,7 @@ export default function Rosetta({
                                 <div className="flex gap-2">
                                     <button
                                         onClick={() => {
+                                            discardBatch();
                                             setCsvRows([]);
                                             setNdaBatchState({});
                                             setOmapBatchState({});
@@ -1246,11 +1330,19 @@ export default function Rosetta({
                                         <X className="w-4 h-4" />
                                         Clear
                                     </button>
+                                    {batchProcessing && (
+                                        <button
+                                            onClick={() => batchAbortRef.current?.abort()}
+                                            className="px-3 py-1.5 text-sm border border-gray-300 rounded-lg hover:bg-gray-50"
+                                        >
+                                            Cancel
+                                        </button>
+                                    )}
                                     <button
                                         onClick={() =>
                                             void handleBatchProcess()
                                         }
-                                        disabled={batchProcessing}
+                                        disabled={batchProcessing || session.locked}
                                         className="px-4 py-1.5 bg-indigo-600 text-white text-sm font-medium rounded-lg hover:bg-indigo-700 disabled:opacity-50 flex items-center gap-2"
                                     >
                                         {batchProcessing ? (
@@ -1261,12 +1353,29 @@ export default function Rosetta({
                                         ) : (
                                             <>
                                                 <Search className="w-3.5 h-3.5" />
-                                                Find Elements
+                                                {canContinue
+                                                    ? `Continue (${unfinishedRows.length} left)`
+                                                    : "Find Elements"}
                                             </>
                                         )}
                                     </button>
                                 </div>
                             </div>
+
+                            {tooLongCount > 0 && (
+                                <p className="text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                                    {tooLongCount} row{tooLongCount !== 1 ? "s are" : " is"} over the{" "}
+                                    {maxDescriptionChars.toLocaleString()}-character limit and will be skipped.
+                                </p>
+                            )}
+                            {batchMessage && (
+                                <p
+                                    role="status"
+                                    className="text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2"
+                                >
+                                    {batchMessage}
+                                </p>
+                            )}
 
                             {/* Accordion rows */}
                             <div className="border border-gray-200 rounded-lg overflow-hidden">

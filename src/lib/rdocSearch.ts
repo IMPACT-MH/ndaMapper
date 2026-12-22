@@ -1,6 +1,7 @@
-import Anthropic from "@anthropic-ai/sdk";
+import { createMessage, estimateUnits, holdBudget, releaseHold, SONNET, type LlmContext } from "./research/llm";
+import { isFatalResearchError } from "./research/responses";
 import { getRdocMatrix, type RdocConstruct } from "./rdocMatrix";
-import { runRosettaSearch, wordOverlapScore, type RosettaResult } from "./rosettaSearch";
+import { ROSETTA_DEADLINE_MS, ROSETTA_MAX_TOKENS, runRosettaSearch, wordOverlapScore, type RosettaResult } from "./rosettaSearch";
 
 export interface RdocResult {
     construct: RdocConstruct;
@@ -28,19 +29,45 @@ function buildCompactMatrixPrompt(constructs: RdocConstruct[]): string {
         .join("\n");
 }
 
+const RDOC_MAX_TOKENS = 1024;
+const RDOC_MATCHES = 3;
+const PROMPT_OVERHEAD_BYTES = 4000; // fixed instructions around the variable text
+
+/**
+ * Matches a description to RDoC constructs, then finds NDA elements for each.
+ * That is up to four LLM calls, so their budget is set aside before the first.
+ */
 export async function runRdocSearch(
+    ctx: LlmContext,
     description: string,
     exclude: string[] = []
 ): Promise<RdocSearchResponse> {
-    const excludeSet = new Set(exclude.map((s) => s.toLowerCase()));
-    const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
-
     const matrix = await getRdocMatrix();
     if (matrix.constructs.length === 0) {
         return { searchTerms: [], results: [] };
     }
-
     const compactList = buildCompactMatrixPrompt(matrix.constructs);
+    const promptBytes = Buffer.byteLength(compactList + description) + PROMPT_OVERHEAD_BYTES;
+    const hold = holdBudget(
+        ctx,
+        estimateUnits(SONNET, promptBytes, RDOC_MAX_TOKENS) +
+            RDOC_MATCHES * estimateUnits(SONNET, PROMPT_OVERHEAD_BYTES, ROSETTA_MAX_TOKENS)
+    );
+    try {
+        return await searchConstructs({ ...ctx, hold }, matrix.constructs, compactList, description, exclude);
+    } finally {
+        releaseHold(hold);
+    }
+}
+
+async function searchConstructs(
+    ctx: LlmContext,
+    constructs: RdocConstruct[],
+    compactList: string,
+    description: string,
+    exclude: string[]
+): Promise<RdocSearchResponse> {
+    const excludeSet = new Set(exclude.map((s) => s.toLowerCase()));
 
     interface LlmMatch {
         constructId: string;
@@ -52,9 +79,9 @@ export async function runRdocSearch(
     let allNdaSearchTerms: string[] = [];
 
     try {
-        const msg = await client.messages.create({
-            model: "claude-sonnet-4-6",
-            max_tokens: 1024,
+        const msg = await createMessage(ctx, {
+            model: SONNET,
+            max_tokens: RDOC_MAX_TOKENS,
             temperature: 0,
             messages: [
                 {
@@ -85,24 +112,25 @@ Rules:
 - Keep each ndaSearchTerm short (1-4 words), clinical, and specific`,
                 },
             ],
-        });
+        }, ROSETTA_DEADLINE_MS);
 
         const text = msg.content[0];
         if (text.type === "text") {
             const raw = text.text.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "");
             const parsed = JSON.parse(raw) as { matches?: LlmMatch[] };
             if (Array.isArray(parsed.matches)) {
-                llmMatches = parsed.matches.slice(0, 3);
+                llmMatches = parsed.matches.slice(0, RDOC_MATCHES);
                 allNdaSearchTerms = llmMatches.flatMap((m) => m.ndaSearchTerms ?? []);
             }
         }
     } catch (err) {
+        if (isFatalResearchError(err)) throw err;
         console.warn("[rdocSearch] LLM classification failed:", err instanceof Error ? err.message : String(err));
         return { searchTerms: [], results: [] };
     }
 
     // Resolve construct objects
-    const constructById = new Map(matrix.constructs.map((c) => [c.id, c]));
+    const constructById = new Map(constructs.map((c) => [c.id, c]));
 
     // For each matched construct, run a parallel NDA search
     const ndaSearchPromises = llmMatches.map(async (match, idx): Promise<RdocResult | null> => {
@@ -115,9 +143,10 @@ Rules:
 
         let ndaElements: RosettaResult[] = [];
         try {
-            const ndaResp = await runRosettaSearch(primaryTerm, []);
+            const ndaResp = await runRosettaSearch(ctx, primaryTerm, []);
             ndaElements = ndaResp.results.slice(0, 5);
-        } catch {
+        } catch (err) {
+            if (isFatalResearchError(err)) throw err;
             // NDA search failure is non-fatal
         }
 

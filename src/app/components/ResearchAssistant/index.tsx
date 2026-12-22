@@ -25,7 +25,23 @@ import { MockReadyMessage } from "./MockReadyMessage";
 import { HarmonizeMessage } from "./HarmonizeMessage";
 import { ElementHarmonizeMessage } from "./ElementHarmonizeMessage";
 import { PrintableReport } from "./PrintableReport";
+import AccessCodePanel from "../AccessCodePanel";
+import { describeError, ResearchApiError, researchFetch } from "@/lib/researchClient";
 import { Trash2, FileDown } from "lucide-react";
+
+const HISTORY_TO_SEND = 12;
+
+/** Only what a follow-up question needs, so long chats stay within the server limits. */
+function summarizeSuggestions(data: SuggestResponse): string {
+    return JSON.stringify({
+        reasoning: data.reasoning,
+        suggestions: data.suggestions.map(({ shortName, title, relevanceReason }) => ({
+            shortName,
+            title,
+            relevanceReason,
+        })),
+    });
+}
 
 function detectIntent(q: string): "structures" | "elements" {
     const lower = q.toLowerCase();
@@ -80,6 +96,7 @@ function saveSession(messages: ChatMsg[]) {
 }
 
 export default function ResearchAssistant({
+    session,
     databaseStructures,
     databaseSites: _databaseSites,
     databaseFilterEnabled,
@@ -135,7 +152,18 @@ export default function ResearchAssistant({
     const [showReport, setShowReport] = useState(false);
     const [elementProgress, setElementProgress] = useState<string>("");
 
+    // The running request. A new one, or clearing the chat, cancels it.
+    const requestRef = useRef<AbortController | null>(null);
+    const beginRequest = useCallback((): AbortSignal => {
+        requestRef.current?.abort();
+        requestRef.current = new AbortController();
+        return requestRef.current.signal;
+    }, []);
+    useEffect(() => () => requestRef.current?.abort(), []);
+
     const clearChat = useCallback(() => {
+        requestRef.current?.abort();
+        setElementProgress("");
         setChatMessages([]);
         setInputText("");
         setRScript("");
@@ -180,8 +208,13 @@ export default function ResearchAssistant({
     }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
     useEffect(() => {
-        if (chatMessages.length > 0) saveSession(chatMessages);
-    }, [chatMessages]);
+        if (chatMessages.length > 0) {
+            saveSession(chatMessages);
+        } else if (mounted) {
+            // A failed first question is removed again, so do not restore it later
+            localStorage.removeItem(STORAGE_KEY);
+        }
+    }, [chatMessages, mounted]);
 
     useEffect(() => {
         chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -259,15 +292,25 @@ export default function ResearchAssistant({
     // handleSuggest
     // ---------------------------------------------------------------------------
 
+    /** Puts the question back in the input and removes its unanswered bubble. */
+    const undoQuestion = useCallback((bubbleId: string, text: string | null) => {
+        setChatMessages((prev) => prev.filter((m) => m.id !== bubbleId));
+        if (text !== null) setInputText(text);
+    }, []);
+
     const handleSuggest = async (q: string, isRefinement: boolean) => {
         if (!q.trim()) return;
-        const historyToSend = isRefinement ? suggestHistory : [];
+        const historyToSend = isRefinement
+            ? suggestHistory.slice(-HISTORY_TO_SEND)
+            : [];
+        const bubbleId = crypto.randomUUID();
+        const signal = beginRequest();
         dispatch({ type: "SUGGEST_START" });
         setErrorMsg(null);
 
         if (!isRefinement) {
             setChatMessages([
-                { id: crypto.randomUUID(), type: "user", text: q },
+                { id: bubbleId, type: "user", text: q },
             ]);
             setSelectedShortNames(new Set());
             setSelectedStructures([]);
@@ -279,24 +322,18 @@ export default function ResearchAssistant({
         } else {
             setChatMessages((prev) => [
                 ...prev,
-                { id: crypto.randomUUID(), type: "user", text: q },
+                { id: bubbleId, type: "user", text: q },
             ]);
         }
 
         try {
-            const res = await fetch("/api/v1/research/suggest", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
+            const res = await researchFetch("suggest", {
                     question: q,
                     databaseStructures: databaseFilterEnabled
                         ? databaseStructures
                         : [],
                     conversationHistory: historyToSend,
-                }),
-            });
-            if (!res.ok)
-                throw new Error((await res.text()) || `HTTP ${res.status}`);
+                }, signal);
             const data = (await res.json()) as SuggestResponse;
 
             setChatMessages((prev) => [
@@ -311,17 +348,16 @@ export default function ResearchAssistant({
             ]);
             dispatch({ type: "SUGGEST_DONE" });
 
-            const assistantContent = JSON.stringify({
-                suggestions: data.suggestions,
-                reasoning: data.reasoning,
-            });
+            const assistantContent = summarizeSuggestions(data);
             setSuggestHistory([
                 ...historyToSend,
                 { role: "user" as const, content: q },
                 { role: "assistant" as const, content: assistantContent },
             ]);
         } catch (err) {
-            setErrorMsg(err instanceof Error ? err.message : String(err));
+            if (signal.aborted) return;
+            undoQuestion(bubbleId, q);
+            setErrorMsg(describeError(err));
             dispatch({ type: "ERROR" });
         }
     };
@@ -366,25 +402,20 @@ export default function ResearchAssistant({
                 )
                 .at(-1)?.text ?? "";
 
+        const signal = beginRequest();
         setIsLoadingMore(true);
         setErrorMsg(null);
 
         try {
-            const res = await fetch("/api/v1/research/suggest", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
+            const res = await researchFetch("suggest", {
                     question:
                         lastUserMsg || "Show me more relevant instruments",
                     databaseStructures: databaseFilterEnabled
                         ? databaseStructures
                         : [],
-                    conversationHistory: suggestHistory,
+                    conversationHistory: suggestHistory.slice(-HISTORY_TO_SEND),
                     excludeShortNames,
-                }),
-            });
-            if (!res.ok)
-                throw new Error((await res.text()) || `HTTP ${res.status}`);
+                }, signal);
             const data = (await res.json()) as SuggestResponse;
 
             setChatMessages((prev) =>
@@ -401,7 +432,7 @@ export default function ResearchAssistant({
                 ),
             );
         } catch (err) {
-            setErrorMsg(err instanceof Error ? err.message : String(err));
+            if (!signal.aborted) setErrorMsg(describeError(err));
         } finally {
             setIsLoadingMore(false);
         }
@@ -410,6 +441,7 @@ export default function ResearchAssistant({
         databaseFilterEnabled,
         databaseStructures,
         suggestHistory,
+        beginRequest,
     ]);
 
     // ---------------------------------------------------------------------------
@@ -422,15 +454,9 @@ export default function ResearchAssistant({
         setErrorMsg(null);
 
         try {
-            const res = await fetch("/api/v1/research/mock", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
+            const res = await researchFetch("mock", {
                     selectedStructures: [...selectedShortNames],
-                }),
-            });
-            if (!res.ok)
-                throw new Error((await res.text()) || `HTTP ${res.status}`);
+                });
             const datasets = (await res.json()) as MockDataset[];
             setMockDatasets(datasets);
             setSelectedStructures(datasets.map((d) => d.structure));
@@ -446,7 +472,7 @@ export default function ResearchAssistant({
             ]);
             dispatch({ type: "GENERATE_DONE" });
         } catch (err) {
-            setErrorMsg(err instanceof Error ? err.message : String(err));
+            setErrorMsg(describeError(err));
             dispatch({ type: "ERROR" });
         }
     }, [selectedShortNames]);
@@ -474,6 +500,7 @@ export default function ResearchAssistant({
                 ? `${q}${mergedContext}\n\nR/Python script to adapt:\n\`\`\`${scriptLang ?? "r"}\n${script}\n\`\`\``
                 : `${q}${mergedContext}`;
 
+            const signal = beginRequest();
             dispatch({ type: "ANALYZE_START" });
             setAnalysisText("");
 
@@ -493,18 +520,12 @@ export default function ResearchAssistant({
             ]);
 
             try {
-                const res = await fetch("/api/v1/research/analyze", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({
+                const res = await researchFetch("analyze", {
                         question: fullQuestion,
                         selectedStructures,
                         mockDatasets,
                         conversationHistory,
-                    }),
-                });
-                if (!res.ok)
-                    throw new Error((await res.text()) || `HTTP ${res.status}`);
+                    }, signal);
 
                 const reader = res.body?.getReader();
                 if (!reader) throw new Error("No response stream");
@@ -563,7 +584,8 @@ export default function ResearchAssistant({
                 ]);
                 dispatch({ type: "ANALYZE_DONE" });
             } catch (err) {
-                const msg = err instanceof Error ? err.message : String(err);
+                if (signal.aborted) return;
+                const msg = describeError(err);
                 setErrorMsg(msg);
                 dispatch({ type: "ERROR" });
                 setChatMessages((prev) =>
@@ -581,6 +603,7 @@ export default function ResearchAssistant({
             conversationHistory,
             mergedDatasets,
             scriptLang,
+            beginRequest,
         ],
     );
 
@@ -590,6 +613,7 @@ export default function ResearchAssistant({
 
     const handleHarmonize = useCallback(async () => {
         if (mockDatasets.length < 2) return;
+        const signal = beginRequest();
         dispatch({ type: "HARMONIZE_START" });
         setErrorMsg(null);
 
@@ -604,16 +628,10 @@ export default function ResearchAssistant({
         }));
 
         try {
-            const res = await fetch("/api/v1/research/harmonize", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
+            const res = await researchFetch("harmonize", {
                     question: lastQ,
                     structures: structuresWithElements,
-                }),
-            });
-            if (!res.ok)
-                throw new Error((await res.text()) || `HTTP ${res.status}`);
+                }, signal);
             const data = (await res.json()) as HarmonizeResponse;
 
             setChatMessages((prev) => [
@@ -626,23 +644,26 @@ export default function ResearchAssistant({
             ]);
             dispatch({ type: "HARMONIZE_DONE" });
         } catch (err) {
-            setErrorMsg(err instanceof Error ? err.message : String(err));
+            if (signal.aborted) return;
+            setErrorMsg(describeError(err));
             dispatch({ type: "ERROR" });
         }
-    }, [mockDatasets, chatMessages]);
+    }, [mockDatasets, chatMessages, beginRequest]);
 
     // ---------------------------------------------------------------------------
     // handleElementSearch
     // ---------------------------------------------------------------------------
 
     const handleElementSearch = useCallback(
-        async (question: string) => {
+        async (question: string, typedByUser = true) => {
+            const bubbleId = crypto.randomUUID();
+            const signal = beginRequest();
             dispatch({ type: "ELEMENT_HARMONIZE_START" });
             setErrorMsg(null);
             setChatMessages((prev) => [
                 ...prev,
                 {
-                    id: crypto.randomUUID(),
+                    id: bubbleId,
                     type: "user" as const,
                     text: question,
                 },
@@ -665,67 +686,64 @@ export default function ResearchAssistant({
                           }))
                     : [];
 
-            if (suggestions.length === 0) {
+            if (suggestions.length === 0 && typedByUser) {
                 try {
-                    const suggestRes = await fetch("/api/v1/research/suggest", {
-                        method: "POST",
-                        headers: { "Content-Type": "application/json" },
-                        body: JSON.stringify({
+                    const suggestRes = await researchFetch("suggest", {
                             question,
                             databaseStructures,
                             conversationHistory: [],
-                        }),
-                    });
-                    if (suggestRes.ok) {
-                        const suggestData =
-                            (await suggestRes.json()) as SuggestResponse;
-                        setChatMessages((prev) => [
-                            ...prev,
-                            {
-                                id: crypto.randomUUID(),
-                                type: "suggestions" as const,
-                                suggestions: suggestData.suggestions,
-                                reasoning: suggestData.reasoning,
-                                networkGraph: suggestData.networkGraph,
-                            },
-                        ]);
-                        dispatch({ type: "SUGGEST_DONE" });
-                        setSuggestHistory([
-                            { role: "user" as const, content: question },
-                            {
-                                role: "assistant" as const,
-                                content: JSON.stringify({
-                                    suggestions: suggestData.suggestions,
-                                    reasoning: suggestData.reasoning,
-                                }),
-                            },
-                        ]);
-                        return;
-                    }
-                } catch {
-                    /* proceed with empty */
+                        }, signal);
+                    const suggestData =
+                        (await suggestRes.json()) as SuggestResponse;
+                    setChatMessages((prev) => [
+                        ...prev,
+                        {
+                            id: crypto.randomUUID(),
+                            type: "suggestions" as const,
+                            suggestions: suggestData.suggestions,
+                            reasoning: suggestData.reasoning,
+                            networkGraph: suggestData.networkGraph,
+                        },
+                    ]);
+                    dispatch({ type: "SUGGEST_DONE" });
+                    setSuggestHistory([
+                        { role: "user" as const, content: question },
+                        {
+                            role: "assistant" as const,
+                            content: summarizeSuggestions(suggestData),
+                        },
+                    ]);
+                    return;
+                } catch (err) {
+                    if (signal.aborted) return;
+                    undoQuestion(bubbleId, typedByUser ? question : null);
+                    setErrorMsg(describeError(err));
+                    dispatch({ type: "ERROR" });
+                    return;
                 }
             }
 
+            if (suggestions.length < 2) {
+                undoQuestion(bubbleId, typedByUser ? question : null);
+                setErrorMsg("Select at least two instruments to compare.");
+                dispatch({ type: "ERROR" });
+                return;
+            }
+
             try {
-                const res = await fetch("/api/v1/research/element-harmonize", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({
+                const res = await researchFetch("element-harmonize", {
                         question,
                         suggestions,
-                    }),
-                });
-                if (!res.ok)
-                    throw new Error((await res.text()) || `HTTP ${res.status}`);
+                    }, signal);
 
                 const reader = res.body!.getReader();
                 const decoder = new TextDecoder();
                 let buffer = "";
+                let gotResult = false;
                 while (true) {
                     const { done, value } = await reader.read();
-                    if (done) break;
-                    buffer += decoder.decode(value, { stream: true });
+                    // On the last read, add a newline so a final partial line is parsed too
+                    buffer += done ? "\n" : decoder.decode(value, { stream: true });
                     const lines = buffer.split("\n");
                     buffer = lines.pop()!;
                     for (const line of lines) {
@@ -742,8 +760,12 @@ export default function ResearchAssistant({
                             );
                         }
                         if (event.type === "error")
-                            throw new Error(event.message as string);
+                            throw new ResearchApiError(
+                                event.message as string,
+                                "unknown",
+                            );
                         if (event.type === "result") {
+                            gotResult = true;
                             const data =
                                 event as unknown as ElementHarmonizeResponse;
                             setChatMessages((prev) => [
@@ -765,15 +787,20 @@ export default function ResearchAssistant({
                             ]);
                         }
                     }
+                    if (done) break;
                 }
+                if (!gotResult)
+                    throw new Error("The connection ended early. Please try again.");
                 setElementProgress("");
             } catch (err) {
+                if (signal.aborted) return;
                 setElementProgress("");
-                setErrorMsg(err instanceof Error ? err.message : String(err));
+                undoQuestion(bubbleId, typedByUser ? question : null);
+                setErrorMsg(describeError(err));
                 dispatch({ type: "ERROR" });
             }
         },
-        [chatMessages, databaseStructures],
+        [chatMessages, databaseStructures, undoQuestion, beginRequest],
     );
 
     // ---------------------------------------------------------------------------
@@ -782,13 +809,12 @@ export default function ResearchAssistant({
 
     const handleSubmit = () => {
         const text = inputText.trim();
-        if (!text || isLoading) return;
+        if (!text || isLoading || session.locked) return;
         setInputText("");
         if (detectIntent(text) === "elements") {
             void handleElementSearch(text);
         } else {
-            const hasHistory = phase === "selecting" || phase === "complete";
-            void handleSuggest(text, hasHistory);
+            void handleSuggest(text, hasResults);
         }
     };
 
@@ -803,6 +829,9 @@ export default function ResearchAssistant({
         ),
         ...mergedDatasets.map((m) => m.name),
     ];
+
+    // Anything beyond an unanswered question; survives errors, unlike the phase
+    const hasResults = chatMessages.some((m) => m.type !== "user");
 
     const isLoading =
         phase === "suggesting" ||
@@ -917,6 +946,7 @@ export default function ResearchAssistant({
                         all NDA structures.
                     </div>
                 )}
+                <AccessCodePanel session={session} />
                 {/* <Phase2Banner /> */}
             </div>
 
@@ -954,6 +984,7 @@ export default function ResearchAssistant({
                                 isLatest={i === latestSuggestionsIdx}
                                 onGenerate={() => void handleGenerateMock()}
                                 isGenerating={
+                                    session.locked ||
                                     phase === "generating" ||
                                     phase === "element-harmonizing" ||
                                     phase === "suggesting"
@@ -969,10 +1000,14 @@ export default function ResearchAssistant({
                                         ),
                                     )
                                 }
-                                onFindElements={() =>
-                                    void handleElementSearch(
-                                        "Which elements can I harmonize across these instruments?",
-                                    )
+                                onFindElements={
+                                    session.isRouteEnabled("element-harmonize")
+                                        ? () =>
+                                              void handleElementSearch(
+                                                  "Which elements can I harmonize across these instruments?",
+                                                  false,
+                                              )
+                                        : undefined
                                 }
                             />
                         );
@@ -1013,7 +1048,9 @@ export default function ResearchAssistant({
                                 }}
                                 onHarmonize={
                                     phase === "complete" &&
-                                    mockDatasets.length > 1
+                                    mockDatasets.length > 1 &&
+                                    !session.locked &&
+                                    session.isRouteEnabled("harmonize")
                                         ? () => void handleHarmonize()
                                         : undefined
                                 }
@@ -1058,10 +1095,14 @@ export default function ResearchAssistant({
                         elementProgress={elementProgress}
                     />
                 )}
-                {phase === "error" && errorMsg && (
+                {errorMsg && !isLoading && (
                     <ErrorBubble
                         msg={errorMsg}
-                        onDismiss={() => dispatch({ type: "DISMISS_ERROR" })}
+                        onDismiss={() => {
+                            setErrorMsg(null);
+                            if (phase === "error")
+                                dispatch({ type: "DISMISS_ERROR", hasResults });
+                        }}
                     />
                 )}
                 <div ref={chatEndRef} />
@@ -1147,7 +1188,8 @@ export default function ResearchAssistant({
                         value={inputText}
                         onChange={(e) => setInputText(e.target.value)}
                         placeholder={inputPlaceholder}
-                        disabled={isLoading}
+                        disabled={isLoading || session.locked}
+                        maxLength={session.status?.maxQuestionChars}
                         onKeyDown={(e) => {
                             if (e.key === "Enter" && !e.shiftKey) {
                                 e.preventDefault();
@@ -1176,7 +1218,7 @@ export default function ResearchAssistant({
                     )}
                     <button
                         onClick={handleSubmit}
-                        disabled={isLoading || !inputText.trim()}
+                        disabled={isLoading || session.locked || !inputText.trim()}
                         className="px-4 py-2 bg-purple-600 text-white text-sm font-medium rounded-lg hover:bg-purple-700 disabled:opacity-50 transition-colors whitespace-nowrap"
                     >
                         {phase === "suggesting"

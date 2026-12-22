@@ -3,10 +3,14 @@
  * Used by both the Rosetta route and the element-harmonize route.
  */
 
-import Anthropic from "@anthropic-ai/sdk";
+import { createMessage, SONNET, type LlmContext } from "./research/llm";
+import { isFatalResearchError } from "./research/responses";
 
 const NDA_SEARCH_URL = "https://nda.nih.gov/api/search/nda/dataelement/full?size=50&highlight=false&ddsize=50";
 const NDA_ELEMENT_URL = "https://nda.nih.gov/api/datadictionary/dataelement";
+
+export const ROSETTA_MAX_TOKENS = 512;
+export const ROSETTA_DEADLINE_MS = 45_000;
 
 interface NdaSearchResult {
     name?: string;
@@ -74,14 +78,19 @@ const STOPWORDS = new Set([
     "two","three","four","five","six","seven","eight","nine","ten",
 ]);
 
+export function contentWords(s: string): Set<string> {
+    return new Set(
+        s.toLowerCase().replace(/[^a-z0-9\s]/g, " ").split(/\s+/)
+         .filter((w) => w.length > 2 && !STOPWORDS.has(w))
+    );
+}
+
 export function wordOverlapScore(a: string, b: string): number {
-    const tokenize = (s: string) =>
-        new Set(
-            s.toLowerCase().replace(/[^a-z0-9\s]/g, " ").split(/\s+/)
-             .filter((w) => w.length > 2 && !STOPWORDS.has(w))
-        );
-    const setA = tokenize(a);
-    const setB = tokenize(b);
+    return wordSetOverlap(contentWords(a), contentWords(b));
+}
+
+/** Same score for already tokenized text, for comparing many pairs. */
+export function wordSetOverlap(setA: Set<string>, setB: Set<string>): number {
     if (setA.size === 0 || setB.size === 0) return 0;
     const intersection = [...setA].filter((w) => setB.has(w)).length;
     return intersection / Math.max(setA.size, setB.size, 1);
@@ -140,20 +149,20 @@ async function fetchElementDetail(name: string): Promise<NdaElementDetail | null
  * scores and deduplicates results.
  */
 export async function runRosettaSearch(
+    ctx: LlmContext,
     description: string,
     exclude: string[] = []
 ): Promise<RosettaSearchResponse> {
     const excludeSet = new Set(exclude.map((s) => s.toLowerCase()));
-    const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
 
     let searchTerms: string[] = [];
     let candidateNames: string[] = [];
     let structureShortNames: string[] = [];
 
     try {
-        const msg = await client.messages.create({
-            model: "claude-sonnet-4-6",
-            max_tokens: 512,
+        const msg = await createMessage(ctx, {
+            model: SONNET,
+            max_tokens: ROSETTA_MAX_TOKENS,
             temperature: 0,
             messages: [
                 {
@@ -176,7 +185,7 @@ Tips:
 - Prefer the simplest plausible name: "serve/serving in the military" → military_service, not active_duty_status.`,
                 },
             ],
-        });
+        }, ROSETTA_DEADLINE_MS);
 
         const text = msg.content[0];
         if (text.type === "text") {
@@ -187,6 +196,7 @@ Tips:
             structureShortNames = Array.isArray(parsed.structureShortNames) ? parsed.structureShortNames.slice(0, 2) : [];
         }
     } catch (err) {
+        if (isFatalResearchError(err)) throw err;
         console.warn("[rosettaSearch] LLM term extraction failed, falling back to direct search:", err instanceof Error ? err.message : String(err));
     }
 

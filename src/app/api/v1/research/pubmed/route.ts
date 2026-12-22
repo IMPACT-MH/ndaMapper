@@ -1,4 +1,14 @@
-import { NextRequest, NextResponse } from "next/server";
+import type { NextRequest } from "next/server";
+import { limit, loadSecrets } from "@/lib/research/config";
+import { clientIp, readJsonObject } from "@/lib/research/guard";
+import { ResearchError, researchErrorResponse, researchJson } from "@/lib/research/responses";
+import { consumeRate } from "@/lib/research/usageStore";
+import { requiredText } from "@/lib/research/validate";
+
+// Public: the data dictionary searches PubMed automatically, without a session.
+const MAX_RESULTS = 50;
+const MAX_QUERY_CHARS = 1000;
+const TIMEOUT_MS = 15_000;
 
 const ESEARCH_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi";
 const EFETCH_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi";
@@ -10,10 +20,6 @@ interface PubMedRecord {
   url: string;
   matched_terms: string[];
   authors: string[];
-}
-
-function normalizeQueryTerm(term: string): string {
-  return term.trim();
 }
 
 function queryTermsFromQuery(query: string): string[] {
@@ -133,6 +139,7 @@ async function fetchPubMedRecords(
 
     const searchResponse = await fetch(`${ESEARCH_URL}?${searchParams}`, {
       headers: { "User-Agent": "NDAMapper/1.0" },
+      signal: AbortSignal.timeout(TIMEOUT_MS),
     });
 
     if (!searchResponse.ok) {
@@ -155,6 +162,7 @@ async function fetchPubMedRecords(
 
     const fetchResponse = await fetch(`${EFETCH_URL}?${fetchParams}`, {
       headers: { "User-Agent": "NDAMapper/1.0" },
+      signal: AbortSignal.timeout(TIMEOUT_MS),
     });
 
     if (!fetchResponse.ok) {
@@ -171,34 +179,31 @@ async function fetchPubMedRecords(
   }
 }
 
-export async function POST(request: NextRequest) {
+function limitByIp(request: NextRequest): void {
+  if (!loadSecrets()) return; // no usage database configured
   try {
-    const body = await request.json();
-    const { query, maxResults = 5 } = body;
-
-    const finalQuery = typeof query === "string"
-      ? normalizeQueryTerm(query)
-      : "";
-
-    if (!finalQuery) {
-      return NextResponse.json(
-        { error: "No search query provided" },
-        { status: 400 }
-      );
-    }
-
-    const { records, totalCount } = await fetchPubMedRecords(finalQuery, maxResults);
-
-    return NextResponse.json({
-      query: finalQuery,
-      results: records,
-      totalCount,
-    });
-  } catch (error) {
-    console.error("Error in PubMed search:", error);
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : "Unknown error" },
-      { status: 500 }
+    consumeRate(
+      [{ key: `pubmed:ip:${clientIp(request)}`, windowMs: 60_000, max: limit("RESEARCH_RATE_PUBMED_PER_MIN_IP") }],
+      "PubMed search is busy. Please try again shortly."
     );
+  } catch (err) {
+    // This route costs nothing, so keep it working if the usage database is down
+    if (err instanceof ResearchError && err.code === "rate_limited") throw err;
+  }
+}
+
+export async function POST(request: NextRequest): Promise<Response> {
+  try {
+    limitByIp(request);
+    const body = await readJsonObject(request, 8192);
+    const query = requiredText(body, "query", MAX_QUERY_CHARS);
+    const requested = Number.isSafeInteger(body.maxResults) ? (body.maxResults as number) : 5;
+    const maxResults = Math.min(Math.max(requested, 1), MAX_RESULTS);
+
+    const { records, totalCount } = await fetchPubMedRecords(query, maxResults);
+    return researchJson({ query, results: records, totalCount });
+  } catch (err) {
+    if (!(err instanceof ResearchError)) console.error("Error in PubMed search:", err);
+    return researchErrorResponse(err);
   }
 }

@@ -69,6 +69,11 @@ Install project dependencies:
 npm install
 ```
 
+Optional: to use the AI features (Research Assistant and Rosetta), copy the example settings and fill in the required values. Everything else works without them.
+```bash
+cp .env.example .env.local
+```
+
 Start the development server:
 ```bash
 npm run dev

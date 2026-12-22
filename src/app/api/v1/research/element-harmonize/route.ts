@@ -1,7 +1,12 @@
-import { NextRequest, NextResponse } from "next/server";
-import Anthropic from "@anthropic-ai/sdk";
-import { createErrorResponse, createOptionsResponse, CORS_HEADERS } from "@/lib/api-client";
-import { wordOverlapScore, preprocessMatchText } from "@/lib/rosettaSearch";
+import type Anthropic from "@anthropic-ai/sdk";
+import { limit } from "@/lib/research/config";
+import { withResearch } from "@/lib/research/guard";
+import {
+    createMessage, estimateUnits, HAIKU, holdBudget, releaseHold, SONNET, type LlmContext,
+} from "@/lib/research/llm";
+import { isFatalResearchError, NO_STORE, ResearchError } from "@/lib/research/responses";
+import { badRequest, clippedText, objectList, requiredText, shortName, textList } from "@/lib/research/validate";
+import { contentWords, preprocessMatchText, wordSetOverlap } from "@/lib/rosettaSearch";
 import type { ElementHarmonizeResponse, ElementHarmonizeSite, ConstructGroup, DataElement } from "@/types";
 
 interface IncomingSuggestion {
@@ -20,6 +25,24 @@ interface ElementRef {
     description: string;
     matchText: string;
     conceptLabel?: string;
+}
+
+const CONCEPT_BATCH_SIZE = 40;
+const CONCEPT_MAX_TOKENS = 1024;
+const CONCEPT_PROMPT_BYTES = 18_000; // instructions plus 40 elements of up to 300 characters
+const NAMING_MAX_TOKENS = 8192;
+const NAMING_PROMPT_BYTES = 60_000;
+
+/** Splits a total allowance fairly: small groups keep everything, large ones share the rest. */
+function fairShares(sizes: number[], perGroup: number, total: number): number[] {
+    const shares = sizes.map(() => 0);
+    let remaining = total;
+    const order = sizes.map((_, i) => i).sort((a, b) => sizes[a] - sizes[b]);
+    order.forEach((index, position) => {
+        shares[index] = Math.min(sizes[index], perGroup, Math.floor(remaining / (order.length - position)));
+        remaining -= shares[index];
+    });
+    return shares;
 }
 
 // Fields present in many instruments but NOT in ndar_subject01 — supplemental exclusion list
@@ -96,8 +119,8 @@ function confidenceFromScore(score: number): "direct" | "partial" | "proxy" {
 async function normalizeConcepts(
     elements: ElementRef[],
     question: string,
-    client: Anthropic,
-    batchSize = 40,
+    ctx: LlmContext,
+    batchSize = CONCEPT_BATCH_SIZE,
 ): Promise<Map<string, string>> {
     const conceptMap = new Map<string, string>();
     for (let start = 0; start < elements.length; start += batchSize) {
@@ -106,9 +129,9 @@ async function normalizeConcepts(
             .map((e, i) => `${i}: [${e.shortName}] ${e.elementName} — ${e.matchText.slice(0, 300)}`)
             .join("\n");
         try {
-            const msg = await client.messages.create({
-                model: "claude-haiku-4-5-20251001",
-                max_tokens: 1024,
+            const msg = await createMessage(ctx, {
+                model: HAIKU,
+                max_tokens: CONCEPT_MAX_TOKENS,
                 temperature: 0,
                 messages: [{
                     role: "user",
@@ -144,7 +167,7 @@ ${elementList}
 Return ONLY valid JSON mapping each index (as string) to its label:
 {"0": "anhedonia", "1": "depressed_mood", ...}`,
                 }],
-            });
+            }, 45_000);
             const text = msg.content[0];
             if (text.type !== "text") continue;
             const raw = text.text.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "");
@@ -157,6 +180,7 @@ Return ONLY valid JSON mapping each index (as string) to its label:
                 }
             }
         } catch (err) {
+            if (isFatalResearchError(err)) throw err;
             console.warn(`[element-harmonize] concept normalization batch ${start} failed:`, err instanceof Error ? err.message : String(err));
         }
     }
@@ -166,38 +190,44 @@ Return ONLY valid JSON mapping each index (as string) to its label:
 // --------------------------------------------------------------------------
 // Route
 // --------------------------------------------------------------------------
-export async function POST(request: NextRequest): Promise<Response> {
-    if (!process.env.ANTHROPIC_API_KEY) {
-        return createErrorResponse("ANTHROPIC_API_KEY is not configured.", 503);
+export const POST = withResearch("element-harmonize", async (ctx, body) => {
+    const question = requiredText(body, "question", limit("RESEARCH_MAX_QUESTION_CHARS"));
+    const requested = objectList(body.suggestions, "suggestions", 200).map((s): IncomingSuggestion => ({
+        shortName: shortName(s.shortName),
+        title: clippedText(s.title, "title", 200),
+        sites: textList(s.sites, "sites", 100),
+    }));
+    const unique = [...new Map(requested.map((s) => [s.shortName.toLowerCase(), s])).values()];
+    if (unique.length < 2) {
+        throw badRequest("Select at least two instruments to find element relations.");
+    }
+    const suggestions = unique.slice(0, limit("RESEARCH_MAX_STRUCTURES"));
+    const notes: string[] = [];
+    if (suggestions.length < unique.length) {
+        notes.push(`Only the first ${suggestions.length} of ${unique.length} selected instruments were compared.`);
     }
 
-    let question: string;
-    let suggestions: IncomingSuggestion[];
-    try {
-        const body = await request.json() as { question?: string; suggestions?: IncomingSuggestion[] };
-        question = (body.question ?? "").trim();
-        suggestions = body.suggestions ?? [];
-    } catch {
-        return createErrorResponse("Invalid JSON request body", 400);
-    }
-
-    if (!question) return createErrorResponse("question is required", 400);
-    if (suggestions.length < 2) {
-        return NextResponse.json({
-            structures: [],
-            constructs: [],
-            summary: "Select at least two instruments to find element relations.",
-            reasoning: "",
-        } satisfies ElementHarmonizeResponse, { headers: CORS_HEADERS });
-    }
+    // Set the budget aside before streaming starts, so running out is a real 429
+    const maxBatches = Math.ceil(limit("RESEARCH_MAX_ELEMENTS_TOTAL") / CONCEPT_BATCH_SIZE);
+    const hold = holdBudget(
+        ctx,
+        maxBatches * estimateUnits(HAIKU, CONCEPT_PROMPT_BYTES, CONCEPT_MAX_TOKENS) +
+            estimateUnits(SONNET, NAMING_PROMPT_BYTES, NAMING_MAX_TOKENS)
+    );
 
     const encoder = new TextEncoder();
+    const releaseSlot = ctx.holdSlot();
+    const cancelled = new AbortController();
+    const llm: LlmContext = { ...ctx, hold, signal: AbortSignal.any([ctx.signal, cancelled.signal]) };
 
-    const stream = new ReadableStream({
+    const stream = new ReadableStream<Uint8Array>({
         async start(controller) {
             const enqueue = (event: Record<string, unknown>) => {
+                if (llm.signal.aborted) return;
                 controller.enqueue(encoder.encode(JSON.stringify(event) + "\n"));
             };
+            // Keeps proxies from closing the connection during long LLM calls
+            const heartbeat = setInterval(() => enqueue({ type: "ping" }), 15_000);
 
             try {
                 // Step 1: Fetch element schemas from NDA in parallel, reporting each as it resolves
@@ -208,14 +238,12 @@ export async function POST(request: NextRequest): Promise<Response> {
                     ...suggestions.map((s, i) =>
                         fetchStructureElements(s.shortName).then((els) => {
                             enqueue({ type: "progress", current: i + 1, total: suggestions.length, shortName: s.shortName });
-                            console.log(`[element-harmonize] ${s.shortName}: ${els.length} elements fetched`);
                             return els;
                         })
                     ),
                 ]);
 
                 const ndarSubjectFieldNames = new Set(ndarSubjectElements.map((el) => el.name.toLowerCase()));
-                console.log(`[element-harmonize] ndar_subject01: ${ndarSubjectElements.length} fields loaded`);
 
                 const structuresWithElements = suggestions.map((s, i) => ({
                     shortName: s.shortName,
@@ -225,7 +253,7 @@ export async function POST(request: NextRequest): Promise<Response> {
                 }));
 
                 // Step 2: Collect clinical elements (exclude admin/linkage fields)
-                const allElements: ElementRef[] = structuresWithElements.flatMap((s) =>
+                const clinicalElements: ElementRef[][] = structuresWithElements.map((s) =>
                     s.dataElements
                         .filter((el) => {
                             const name = el.name.toLowerCase();
@@ -241,23 +269,25 @@ export async function POST(request: NextRequest): Promise<Response> {
                         }))
                 );
 
-                console.log(`[element-harmonize] ${allElements.length} clinical elements across ${structuresWithElements.length} instruments`);
+                const shares = fairShares(
+                    clinicalElements.map((els) => els.length),
+                    limit("RESEARCH_MAX_ELEMENTS_PER_STRUCTURE"),
+                    limit("RESEARCH_MAX_ELEMENTS_TOTAL")
+                );
+                const allElements = clinicalElements.flatMap((els, i) => els.slice(0, shares[i]));
+                const totalElements = clinicalElements.reduce((sum, els) => sum + els.length, 0);
+                if (allElements.length < totalElements) {
+                    notes.push(`Large instruments were shortened: ${allElements.length} of ${totalElements} elements were compared.`);
+                }
+                const withNotes = (text: string) => [text, ...notes].filter(Boolean).join(" ");
 
                 // Step 3: LLM concept normalization — assign canonical construct labels
                 enqueue({ type: "status", text: "Running concept normalization…" });
 
-                const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
-                const conceptMap = await normalizeConcepts(allElements, question, client);
+                const conceptMap = await normalizeConcepts(allElements, question, llm);
                 for (const el of allElements) {
                     el.conceptLabel = conceptMap.get(`${el.shortName}::${el.elementName}`);
                 }
-                console.log(`[element-harmonize] concept labels assigned to ${conceptMap.size}/${allElements.length} elements`);
-                const labelsByConstruct = new Map<string, string[]>();
-                for (const [key, label] of conceptMap) {
-                    if (!labelsByConstruct.has(label)) labelsByConstruct.set(label, []);
-                    labelsByConstruct.get(label)!.push(key);
-                }
-                console.log("[element-harmonize] concept label groups:", JSON.stringify(Object.fromEntries(labelsByConstruct), null, 2));
 
                 // Step 4: Build pairs — semantic first, then lexical
                 const OVERLAP_THRESHOLD = 0.75;
@@ -277,6 +307,12 @@ export async function POST(request: NextRequest): Promise<Response> {
                     }
                 }
 
+                // Tokenize once per element; the loop below visits every pair
+                const contentTokens = allElements.map((el) => contentWords(el.matchText));
+                const allTokens = allElements.map((el) => new Set(
+                    el.matchText.toLowerCase().replace(/[^a-z0-9\s]/g, " ").split(/\s+/).filter(w => w.length > 2)
+                ));
+
                 for (let i = 0; i < allElements.length; i++) {
                     for (let j = i + 1; j < allElements.length; j++) {
                         const a = allElements[i], b = allElements[j];
@@ -284,13 +320,10 @@ export async function POST(request: NextRequest): Promise<Response> {
                         const key = `${a.shortName}::${a.elementName}|${b.shortName}::${b.elementName}`;
                         if (semanticPairKeys.has(key)) continue;
 
-                        let score = wordOverlapScore(a.matchText, b.matchText);
+                        let score = wordSetOverlap(contentTokens[i], contentTokens[j]);
 
                         // Recall-biased scoring for short descriptions (≤4 content words)
-                        const tokenize = (s: string) => new Set(
-                            s.toLowerCase().replace(/[^a-z0-9\s]/g, " ").split(/\s+/).filter(w => w.length > 2)
-                        );
-                        const tokA = tokenize(a.matchText), tokB = tokenize(b.matchText);
+                        const tokA = allTokens[i], tokB = allTokens[j];
                         const minWords = Math.min(tokA.size, tokB.size);
                         if (minWords <= 4 && minWords > 0) {
                             const intersection = [...tokA].filter(w => tokB.has(w)).length;
@@ -302,8 +335,6 @@ export async function POST(request: NextRequest): Promise<Response> {
                         }
                     }
                 }
-
-                console.log(`[element-harmonize] ${pairs.length} cross-instrument pairs (${semanticPairKeys.size} semantic + ${pairs.length - semanticPairKeys.size} lexical)`);
 
                 // Step 4: Union-Find clustering — keep only clusters spanning ≥2 instruments
                 const rawClusters = buildClusters(pairs);
@@ -338,8 +369,6 @@ export async function POST(request: NextRequest): Promise<Response> {
                     );
                 }
 
-                console.log(`[element-harmonize] ${multiInstrumentClusters.length} clusters spanning ≥2 instruments`);
-
                 const structures: ElementHarmonizeSite[] = structuresWithElements.map((s) => ({
                     shortName: s.shortName,
                     title: s.title,
@@ -351,10 +380,9 @@ export async function POST(request: NextRequest): Promise<Response> {
                         type: "result",
                         structures,
                         constructs: [],
-                        summary: "No shared elements found across these instruments. Try lowering the threshold or describing your research question more specifically.",
+                        summary: withNotes("No shared elements found across these instruments. Try lowering the threshold or describing your research question more specifically."),
                         reasoning: "",
                     });
-                    controller.close();
                     return;
                 }
 
@@ -432,9 +460,9 @@ export async function POST(request: NextRequest): Promise<Response> {
                 let reasoning = "";
 
                 try {
-                    const message = await client.messages.create({
-                        model: "claude-sonnet-4-6",
-                        max_tokens: 8192,
+                    const message = await createMessage(llm, {
+                        model: SONNET,
+                        max_tokens: NAMING_MAX_TOKENS,
                         tools: [nameClustersTool],
                         tool_choice: { type: "tool", name: "name_clusters" },
                         messages: [{
@@ -453,9 +481,9 @@ You may split a cluster into two named constructs if it clearly contains two dis
 Include ALL elements from the provided cluster in your output — do not drop any.
 
 Clusters:
-${JSON.stringify(clusterSummary, null, 2)}`,
+${JSON.stringify(clusterSummary)}`,
                         }],
-                    });
+                    }, 150_000);
 
                     const toolBlock = message.content.find((b) => b.type === "tool_use");
                     if (!toolBlock || toolBlock.type !== "tool_use") throw new Error("No tool_use block");
@@ -503,9 +531,8 @@ ${JSON.stringify(clusterSummary, null, 2)}`,
                         }
                     }
 
-                    console.log(`[element-harmonize] final constructs after LLM naming: ${constructs.length}`);
-
                 } catch (err) {
+                    if (isFatalResearchError(err)) throw err;
                     console.error("[element-harmonize] LLM naming error:", err);
                     constructs = multiInstrumentClusters.map((cluster, i) => ({
                         constructName: `Cluster ${i + 1}`,
@@ -522,25 +549,35 @@ ${JSON.stringify(clusterSummary, null, 2)}`,
                     summary = `Found ${constructs.length} element clusters across instruments.`;
                 }
 
-                enqueue({ type: "result", structures, constructs, summary, reasoning });
+                enqueue({ type: "result", structures, constructs, summary: withNotes(summary), reasoning });
 
             } catch (err) {
-                console.error("[element-harmonize] stream error:", err);
-                enqueue({ type: "error", message: err instanceof Error ? err.message : String(err) });
+                if (!llm.signal.aborted) {
+                    if (!(err instanceof ResearchError)) console.error("[element-harmonize] stream error:", err);
+                    enqueue({
+                        type: "error",
+                        ...(err instanceof ResearchError
+                            ? { message: err.message, code: err.code, retryAfter: err.retryAfter }
+                            : { message: "Finding element relations failed. Please try again.", code: "server_error" }),
+                    });
+                }
             } finally {
-                controller.close();
+                clearInterval(heartbeat);
+                releaseSlot();
+                releaseHold(hold);
+                if (!llm.signal.aborted) controller.close();
             }
+        },
+        cancel() {
+            cancelled.abort();
         },
     });
 
     return new Response(stream, {
         headers: {
+            ...NO_STORE,
             "Content-Type": "application/x-ndjson",
-            ...CORS_HEADERS,
+            "X-Accel-Buffering": "no",
         },
     });
-}
-
-export async function OPTIONS(): Promise<NextResponse> {
-    return createOptionsResponse();
-}
+});

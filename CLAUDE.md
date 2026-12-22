@@ -20,6 +20,9 @@ npm start
 
 # Run linter
 npm run lint
+
+# Check access control and limits on the AI routes (needs a build; uses a fake LLM)
+npm run build && npm run test:research
 ```
 
 Development server runs at http://localhost:3000
@@ -135,6 +138,20 @@ The app includes a toggle to filter all searches to only structures present in t
 - Filters NDA API results to only matching structures
 - Extracts all unique data elements for element search
 - Shows connection errors if IMPACT-MH API unavailable
+
+### Research API Security (`/api/v1/research/*`)
+
+The Research Assistant and Rosetta routes call a paid LLM, so they are locked down. Settings and limits live in the environment and are documented in `.env.example`.
+
+- **`src/lib/research/guard.ts`** - Wrap every AI route in `withResearch(route, handler)`. It checks origin, session, enabled routes, rate limits, body size and concurrency before the handler runs
+- **`src/lib/research/llm.ts`** - The only place that may create an Anthropic client. It reserves daily budget, caps output, sets deadlines, maps errors and logs usage (never prompts)
+- **`src/lib/research/validate.ts`** - Validate all input here; throw `badRequest` for a 400
+- **`src/lib/research/usageStore.ts`** - Rate limits and budgets in SQLite, shared by all processes on one host
+- **`src/lib/research/session.ts`** and **`research/session/route.ts`** - A shared access code is exchanged for a signed cookie
+- **`src/lib/researchClient.ts`**, **`src/hooks/useResearchSession.ts`** - Browser side; use `researchFetch` for these routes
+- `pubmed` and `nda-structures` are public on purpose: dictionary pages load them without a session, and they never call the LLM
+- `analyze`, `harmonize` and `mock` are off by default (`RESEARCH_ENABLED_ROUTES`)
+- Do not add CORS headers to these routes, and read the client IP only from `X-Real-IP` (set by nginx)
 
 ## Important Notes
 

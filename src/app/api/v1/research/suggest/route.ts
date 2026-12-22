@@ -1,23 +1,23 @@
-import { NextRequest, NextResponse } from "next/server";
-import Anthropic from "@anthropic-ai/sdk";
+import type Anthropic from "@anthropic-ai/sdk";
 import { loadMissionContext } from "@/lib/researchContext";
 import { buildNetworkGraph } from "@/lib/networkBuilder";
-import {
-  createErrorResponse,
-  createSuccessResponse,
-  createOptionsResponse,
-  CORS_HEADERS,
-} from "@/lib/api-client";
+import { limit } from "@/lib/research/config";
+import { withResearch } from "@/lib/research/guard";
+import { createMessage, SONNET } from "@/lib/research/llm";
+import { ResearchError, researchJson } from "@/lib/research/responses";
+import { conversationHistory, requiredText, textList } from "@/lib/research/validate";
+import { NDAR_SUBJECT01_FIELDS } from "@/utils/ndaConstants";
 import type {
   DataStructure,
   DataElement,
   CustomTag,
   StructureSuggestion,
-  SuggestRequest,
   SuggestResponse,
 } from "@/types";
 
 const MAX_SUGGESTIONS = 6;
+const LLM_DEADLINE_MS = 50_000;
+const BACKEND_TIMEOUT_MS = 20_000;
 
 async function fetchStructureList(): Promise<DataStructure[]> {
   try {
@@ -26,6 +26,7 @@ async function fetchStructureList(): Promise<DataStructure[]> {
       `http://localhost:${process.env.PORT ?? 3000}`;
     const response = await fetch(`${baseUrl}/api/v1/data-structures`, {
       headers: { "Content-Type": "application/json" },
+      signal: AbortSignal.timeout(BACKEND_TIMEOUT_MS),
     });
     if (!response.ok) return [];
     const data = await response.json() as { dataStructures?: Record<string, DataStructure> } | null;
@@ -41,7 +42,7 @@ async function fetchStructureList(): Promise<DataStructure[]> {
 async function fetchDataElements(shortName: string): Promise<DataElement[]> {
   try {
     const response = await fetch(
-      `https://nda.nih.gov/api/datadictionary/datastructure/${shortName}`,
+      `https://nda.nih.gov/api/datadictionary/datastructure/${encodeURIComponent(shortName)}`,
       { signal: AbortSignal.timeout(10000) }
     );
     if (!response.ok) return [];
@@ -58,7 +59,7 @@ async function fetchTagMap(): Promise<Record<string, { customCategories: string[
       process.env.NEXT_PUBLIC_APP_URL ??
       `http://localhost:${process.env.PORT ?? 3000}`;
 
-    const tagsRes = await fetch(`${baseUrl}/api/v1/tags`);
+    const tagsRes = await fetch(`${baseUrl}/api/v1/tags`, { signal: AbortSignal.timeout(BACKEND_TIMEOUT_MS) });
     if (!tagsRes.ok) return {};
     const tags = (await tagsRes.json()) as CustomTag[];
 
@@ -73,7 +74,9 @@ async function fetchTagMap(): Promise<Record<string, { customCategories: string[
     // Fetch structures for each active tag in parallel
     const tagStructures = await Promise.all(
       activeTags.map(async (tag) => {
-        const res = await fetch(`${baseUrl}/api/v1/tags/${tag.id}/dataStructures`);
+        const res = await fetch(`${baseUrl}/api/v1/tags/${tag.id}/dataStructures`, {
+          signal: AbortSignal.timeout(BACKEND_TIMEOUT_MS),
+        });
         if (!res.ok) return { tag, shortNames: [] as string[] };
         const data = (await res.json()) as { dataStructures: DataStructure[] };
         return {
@@ -101,25 +104,11 @@ async function fetchTagMap(): Promise<Record<string, { customCategories: string[
   }
 }
 
-export async function POST(request: NextRequest): Promise<NextResponse> {
-  if (!process.env.ANTHROPIC_API_KEY) {
-    return createErrorResponse(
-      "ANTHROPIC_API_KEY is not configured. Add it to your .env.local file.",
-      503
-    );
-  }
-
-  let body: SuggestRequest;
-  try {
-    body = await request.json() as SuggestRequest;
-  } catch {
-    return createErrorResponse("Invalid JSON request body", 400);
-  }
-
-  const { question, databaseStructures = [], conversationHistory = [], excludeShortNames = [] } = body;
-  if (!question?.trim()) {
-    return createErrorResponse("question is required", 400);
-  }
+export const POST = withResearch("suggest", async (ctx, body) => {
+  const question = requiredText(body, "question", limit("RESEARCH_MAX_QUESTION_CHARS"));
+  const history = conversationHistory(body.conversationHistory);
+  const databaseStructures = textList(body.databaseStructures, "databaseStructures", 2000);
+  const excludeShortNames = textList(body.excludeShortNames, "excludeShortNames", 200);
 
   // Load mission context, structure list, and custom tag map
   const [missionContext, allStructures, tagMap] = await Promise.all([
@@ -164,14 +153,12 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     };
   });
 
-  const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
-
   const systemPrompt = `You are a research assistant helping scientists find relevant mental health instruments in the IMPACT-MH database.
 
 ${missionContext}
 
 ## Available Instruments (${structureSummary.length} total)
-${JSON.stringify(structureSummary, null, 2)}
+${JSON.stringify(structureSummary)}
 
 ## Your Task
 Given the researcher's question, identify the ${MAX_SUGGESTIONS} most relevant instruments from the list above.
@@ -212,20 +199,17 @@ Rules:
   let reasoning = "";
 
   try {
-    const message = await client.messages.create({
-      model: "claude-sonnet-4-6",
+    const message = await createMessage(ctx, {
+      model: SONNET,
       max_tokens: 2048,
       tools: [suggestInstrumentsTool],
       tool_choice: { type: "tool", name: "suggest_instruments" },
       system: systemPrompt,
       messages: [
-        ...conversationHistory.map((m) => ({
-          role: m.role as "user" | "assistant",
-          content: m.content,
-        })),
+        ...history,
         { role: "user" as const, content: question },
       ],
-    });
+    }, LLM_DEADLINE_MS);
 
     const toolBlock = message.content.find((b) => b.type === "tool_use");
     if (!toolBlock || toolBlock.type !== "tool_use") throw new Error("Unexpected response type");
@@ -241,8 +225,10 @@ Rules:
     const knownNames = new Set(
       filteredStructures.map((s) => s.shortName.toLowerCase())
     );
-    suggestionsRaw = suggestionsRaw
+    const uniqueSuggestions = new Map(suggestionsRaw.map((s) => [s.shortName.toLowerCase(), s]));
+    suggestionsRaw = [...uniqueSuggestions.values()]
       .filter((s) => knownNames.has(s.shortName.toLowerCase()))
+      .slice(0, MAX_SUGGESTIONS) // the prompt asks for this; the second call's size depends on it
       .map((s) => {
         const base = filteredStructures.find(
           (a) => a.shortName.toLowerCase() === s.shortName.toLowerCase()
@@ -259,12 +245,9 @@ Rules:
         };
       });
   } catch (err) {
+    if (err instanceof ResearchError) throw err;
     console.error("LLM suggest error:", err);
-    return createErrorResponse(
-      "Failed to get instrument suggestions",
-      500,
-      err instanceof Error ? err.message : String(err)
-    );
+    throw new ResearchError(502, "upstream_error", "Failed to get instrument suggestions. Please try again.");
   }
 
   // Fetch full dataElements for each suggested structure (in parallel)
@@ -323,16 +306,19 @@ Rules:
       .filter((s) => s.dataElements && s.dataElements.length > 0)
       .map((s) => ({
         shortName: s.shortName,
-        elements: (s.dataElements ?? []).map((el) => ({
-          name: el.name,
-          description: el.description,
-          type: el.type,
-        })),
+        elements: (s.dataElements ?? [])
+          .filter((el) => !NDAR_SUBJECT01_FIELDS.has(el.name.toLowerCase()))
+          .slice(0, limit("RESEARCH_MAX_ELEMENTS_PER_STRUCTURE"))
+          .map((el) => ({
+            name: el.name,
+            description: el.description?.slice(0, 300),
+            type: el.type,
+          })),
       }));
 
     if (instrumentsWithElements.length > 0) {
-      const elementsMessage = await client.messages.create({
-        model: "claude-sonnet-4-6",
+      const elementsMessage = await createMessage(ctx, {
+        model: SONNET,
         max_tokens: 2048,
         tools: [recommendElementsTool],
         tool_choice: { type: "tool", name: "recommend_elements" },
@@ -344,10 +330,10 @@ Rules:
 For each instrument below, identify the 3-5 data elements most relevant to answering the research question. Only include elements that are genuinely useful for this specific question.
 
 Instruments and their elements:
-${JSON.stringify(instrumentsWithElements, null, 2)}`,
+${JSON.stringify(instrumentsWithElements)}`,
           },
         ],
-      });
+      }, LLM_DEADLINE_MS);
 
       const elementsToolBlock = elementsMessage.content.find((b) => b.type === "tool_use");
       if (elementsToolBlock && elementsToolBlock.type === "tool_use") {
@@ -370,6 +356,7 @@ ${JSON.stringify(instrumentsWithElements, null, 2)}`,
     }
   } catch (err) {
     // Element recommendations are best-effort; don't fail the whole request
+    if (ctx.signal.aborted) throw err;
     console.warn("Element recommendations failed:", err instanceof Error ? err.message : String(err));
   }
 
@@ -392,11 +379,5 @@ ${JSON.stringify(instrumentsWithElements, null, 2)}`,
     networkGraph,
   };
 
-  return NextResponse.json(responseBody, { headers: CORS_HEADERS });
-}
-
-export async function OPTIONS(): Promise<NextResponse> {
-  return createOptionsResponse();
-}
-
-void createSuccessResponse; // imported for pattern consistency
+  return researchJson(responseBody);
+});

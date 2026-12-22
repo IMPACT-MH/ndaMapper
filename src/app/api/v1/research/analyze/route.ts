@@ -1,58 +1,55 @@
-import { NextRequest, NextResponse } from "next/server";
-import Anthropic from "@anthropic-ai/sdk";
 import { loadMissionContext, loadSitesContext } from "@/lib/researchContext";
-import { CORS_HEADERS } from "@/lib/api-client";
-import type { AnalyzeRequest, MockDataset } from "@/types";
+import { limit } from "@/lib/research/config";
+import { withResearch, type JsonObject } from "@/lib/research/guard";
+import { SONNET, streamText } from "@/lib/research/llm";
+import { NO_STORE } from "@/lib/research/responses";
+import {
+  clippedText,
+  conversationHistory,
+  list,
+  objectList,
+  requiredText,
+  shortName,
+  textList,
+} from "@/lib/research/validate";
 
-function buildDatasetSummary(datasets: MockDataset[]): string {
-  return datasets
-    .map((ds) => {
-      const fields = ds.schema.slice(0, 20).map((e) => e.name);
-      const sampleRow = ds.rows[0] ?? {};
-      const sampleValues = Object.fromEntries(
-        fields.slice(0, 8).map((f) => [f, sampleRow[f]])
-      );
-      return `### ${ds.structure.shortName} (${ds.rows.length} rows)
-Fields: ${fields.join(", ")}${ds.schema.length > 20 ? ` ... (${ds.schema.length - 20} more)` : ""}
-Sample row: ${JSON.stringify(sampleValues)}`;
-    })
-    .join("\n\n");
+const DEADLINE_MS = 90_000;
+const MAX_FIELDS = 20;
+const MAX_SAMPLE_VALUES = 8;
+
+function asObject(value: unknown): JsonObject {
+  return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as JsonObject) : {};
 }
 
-export async function POST(request: NextRequest): Promise<NextResponse> {
-  if (!process.env.ANTHROPIC_API_KEY) {
-    return new NextResponse(
-      "ANTHROPIC_API_KEY is not configured. Add it to your .env.local file.",
-      { status: 503, headers: { ...CORS_HEADERS, "Content-Type": "text/plain" } }
-    );
-  }
+/** Everything here is caller-supplied text, so each part is validated and clipped. */
+function describeDataset(dataset: JsonObject): string {
+  const name = shortName(asObject(dataset.structure).shortName);
+  const schema = objectList(dataset.schema, "mockDatasets schema", 5000);
+  const rows = list(dataset.rows, "mockDatasets rows", 5000);
+  const fields = schema.slice(0, MAX_FIELDS).map((e) => clippedText(e.name, "schema name", 64));
+  const sampleRow = asObject(rows[0]);
+  const sample = Object.fromEntries(
+    fields.slice(0, MAX_SAMPLE_VALUES).map((f) => [f, String(sampleRow[f] ?? "").slice(0, 100)])
+  );
+  return `### ${name} (${rows.length} rows)
+Fields: ${fields.join(", ")}${schema.length > MAX_FIELDS ? ` ... (${schema.length - MAX_FIELDS} more)` : ""}
+Sample row: ${JSON.stringify(sample)}`;
+}
 
-  let body: AnalyzeRequest;
-  try {
-    body = await request.json() as AnalyzeRequest;
-  } catch {
-    return new NextResponse("Invalid JSON request body", {
-      status: 400,
-      headers: { ...CORS_HEADERS, "Content-Type": "text/plain" },
-    });
-  }
+export const POST = withResearch("analyze", async (ctx, body) => {
+  const maxStructures = limit("RESEARCH_MAX_STRUCTURES");
+  const question = requiredText(body, "question", limit("RESEARCH_MAX_QUESTION_CHARS"));
+  const history = conversationHistory(body.conversationHistory);
+  const structures = objectList(body.selectedStructures, "selectedStructures", maxStructures).map((s) => ({
+    shortName: shortName(s.shortName),
+    title: clippedText(s.title, "title", 200),
+    sites: textList(s.submittedByProjects, "submittedByProjects", 100),
+  }));
+  const datasetSummary = objectList(body.mockDatasets, "mockDatasets", maxStructures)
+    .map(describeDataset)
+    .join("\n\n");
 
-  const { question, selectedStructures, mockDatasets, conversationHistory = [] } = body;
-  if (!question?.trim()) {
-    return new NextResponse("question is required", {
-      status: 400,
-      headers: { ...CORS_HEADERS, "Content-Type": "text/plain" },
-    });
-  }
-
-  // Collect all sites from selected structures
-  const allSites = new Set<string>();
-  for (const s of selectedStructures) {
-    for (const site of s.submittedByProjects ?? []) {
-      allSites.add(site);
-    }
-  }
-
+  const allSites = new Set(structures.flatMap((s) => s.sites));
   const [missionContext, sitesContext] = await Promise.all([
     loadMissionContext(),
     loadSitesContext([...allSites].slice(0, 5)),
@@ -66,10 +63,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
           .join("\n\n")
       : "";
 
-  const datasetSummary = buildDatasetSummary(mockDatasets);
-  const instrumentList = selectedStructures
-    .map((s) => `- **${s.shortName}**: ${s.title}`)
-    .join("\n");
+  const instrumentList = structures.map((s) => `- **${s.shortName}**: ${s.title}`).join("\n");
 
   const systemPrompt = `You are a biostatistics and mental health research consultant helping researchers plan analyses using the IMPACT-MH database.
 
@@ -112,55 +106,46 @@ Chart type rules — follow these strictly:
 When the researcher explicitly requests a histogram, ALWAYS use type "histogram".
 Suggest 1–3 charts that are most informative given the question and available fields.`;
 
-  // Build conversation messages
-  const messages: Anthropic.MessageParam[] = [
-    ...conversationHistory.map((msg) => ({
-      role: msg.role as "user" | "assistant",
-      content: msg.content,
-    })),
-    { role: "user" as const, content: question },
-  ];
-
-  const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
-
-  // Stream the response
-  const stream = await client.messages.stream({
-    model: "claude-sonnet-4-6",
-    max_tokens: 2048,
-    system: systemPrompt,
-    messages,
-  });
+  // Resolves after the first event, so provider errors still get a proper status
+  const text = await streamText(
+    ctx,
+    {
+      model: SONNET,
+      max_tokens: 2048,
+      system: systemPrompt,
+      messages: [...history, { role: "user", content: question }],
+    },
+    DEADLINE_MS
+  );
 
   const encoder = new TextEncoder();
-
-  const readableStream = new ReadableStream({
-    async start(controller) {
+  const releaseSlot = ctx.holdSlot();
+  const stream = new ReadableStream<Uint8Array>({
+    async pull(controller) {
       try {
-        for await (const chunk of stream) {
-          if (
-            chunk.type === "content_block_delta" &&
-            chunk.delta.type === "text_delta"
-          ) {
-            controller.enqueue(encoder.encode(chunk.delta.text));
-          }
+        const { done, value } = await text.next();
+        if (done) {
+          releaseSlot();
+          controller.close();
+        } else {
+          controller.enqueue(encoder.encode(value));
         }
-        controller.close();
       } catch (err) {
+        releaseSlot();
         controller.error(err);
       }
     },
+    async cancel() {
+      releaseSlot();
+      await text.return();
+    },
   });
 
-  return new NextResponse(readableStream, {
+  return new Response(stream, {
     headers: {
-      ...CORS_HEADERS,
+      ...NO_STORE,
       "Content-Type": "text/plain; charset=utf-8",
-      "Transfer-Encoding": "chunked",
       "X-Accel-Buffering": "no",
     },
   });
-}
-
-export async function OPTIONS(): Promise<NextResponse> {
-  return new NextResponse(null, { status: 200, headers: CORS_HEADERS });
-}
+});

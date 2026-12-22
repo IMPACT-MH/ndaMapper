@@ -363,3 +363,31 @@ export interface ElementHarmonizeResponse {
   summary: string;
   reasoning: string;
 }
+
+// ---------------------------------------------------------------------------
+// Research API access
+// ---------------------------------------------------------------------------
+
+export type ResearchErrorCode =
+  | "auth_required"
+  | "invalid_code"
+  | "forbidden_origin"
+  | "route_disabled"
+  | "invalid_request"
+  | "body_too_large"
+  | "rate_limited"
+  | "budget_exhausted"
+  | "not_configured"
+  | "provider_unavailable"
+  | "upstream_error"
+  | "upstream_timeout"
+  | "aborted"
+  | "server_error";
+
+export interface ResearchSessionStatus {
+  configured: boolean;
+  authenticated: boolean;
+  enabledRoutes: string[];
+  maxQuestionChars: number;
+  maxDescriptionChars: number;
+}

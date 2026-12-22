@@ -7,6 +7,9 @@ import {
   ChevronUp,
   ExternalLink,
 } from "lucide-react";
+import { describeError, researchFetch } from "@/lib/researchClient";
+
+const MAX_RESULTS = 50; // same cap as the server
 
 const EDITION_WORDS = "first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|eleventh|twelfth|thirteenth|fourteenth|fifteenth";
 
@@ -72,9 +75,6 @@ const PubMedSearchPanel = ({
 
     setLoading(true);
     setError(null);
-    setResults([]);
-    setTotalCount(null);
-    setSearchQuery(null);
 
     try {
       const queryTerms = [
@@ -90,20 +90,10 @@ const PubMedSearchPanel = ({
         .map((term) => `"${term}"`)
         .join(" AND ");
 
-      const response = await fetch("/api/v1/research/pubmed", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          query: directQuery,
-          maxResults,
-        }),
+      const response = await researchFetch("pubmed", {
+        query: directQuery,
+        maxResults,
       });
-
-      if (!response.ok) {
-        throw new Error(`Search failed: ${response.statusText}`);
-      }
 
       const data = (await response.json()) as {
         results: PubMedRecord[];
@@ -111,12 +101,11 @@ const PubMedSearchPanel = ({
         query: string;
       };
       setResults(data.results);
+      setShownCount(maxResults);
       setTotalCount(data.totalCount);
       setSearchQuery(data.query);
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Failed to search PubMed"
-      );
+      setError(describeError(err));
     } finally {
       setLoading(false);
     }
@@ -198,7 +187,10 @@ const PubMedSearchPanel = ({
           {/* Error Display */}
           {error && (
             <div className="p-3 bg-red-50 border border-red-200 rounded text-red-700 text-sm">
-              {error}
+              {error}{" "}
+              <button onClick={() => handleSearch(shownCount)} className="underline font-medium">
+                Try again
+              </button>
             </div>
           )}
 
@@ -296,13 +288,9 @@ const PubMedSearchPanel = ({
                 </div>
               ))}
 
-              {totalCount !== null && results.length < totalCount && (
+              {totalCount !== null && results.length < totalCount && shownCount < MAX_RESULTS && (
                 <button
-                  onClick={() => {
-                    const next = shownCount + 5;
-                    setShownCount(next);
-                    handleSearch(next);
-                  }}
+                  onClick={() => handleSearch(shownCount + 5)}
                   disabled={loading}
                   className="w-full py-2 text-sm text-blue-600 hover:text-blue-800 hover:bg-blue-50 rounded border border-blue-200 transition-colors disabled:opacity-50"
                 >

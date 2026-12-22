@@ -22,7 +22,7 @@ export interface SuggestionsMessageProps {
     isGenerating: boolean;
     onLoadMore: () => void;
     isLoadingMore: boolean;
-    onFindElements: () => void;
+    onFindElements?: () => void;
 }
 
 export function SuggestionsMessage({
@@ -39,6 +39,9 @@ export function SuggestionsMessage({
     onFindElements,
 }: SuggestionsMessageProps) {
     const [showSelectionWarning, setShowSelectionWarning] = useState(false);
+
+    // Selections from earlier results are not shown here, so they do not count
+    const selectedCount = msg.suggestions.filter((s) => selectedShortNames.has(s.shortName)).length;
 
     return (
         <div className="space-y-3">
@@ -165,9 +168,9 @@ export function SuggestionsMessage({
                                 ? "Loading…"
                                 : "Load more suggestions"}
                         </button>
-                        <button
+                        {onFindElements && <button
                             onClick={() => {
-                                if (selectedShortNames.size === 0) {
+                                if (selectedCount < 2) {
                                     setShowSelectionWarning(true);
                                 } else {
                                     setShowSelectionWarning(false);
@@ -178,15 +181,15 @@ export function SuggestionsMessage({
                             className="px-4 py-2 text-sm border border-indigo-300 text-indigo-700 rounded-lg hover:bg-indigo-50 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
                         >
                             Find Element Relations
-                            {selectedShortNames.size > 0
-                                ? ` (${selectedShortNames.size})`
+                            {selectedCount > 0
+                                ? ` (${selectedCount})`
                                 : ""}
-                        </button>
+                        </button>}
                     </div>
-                    {showSelectionWarning && selectedShortNames.size === 0 && (
+                    {showSelectionWarning && selectedCount < 2 && (
                         <div className="flex items-center gap-2 text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
                             <span>
-                                Select at least one instrument to analyze.
+                                Select at least two instruments to compare.
                             </span>
                             <button
                                 onClick={() => {

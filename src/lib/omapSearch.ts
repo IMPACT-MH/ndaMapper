@@ -1,4 +1,5 @@
-import Anthropic from "@anthropic-ai/sdk";
+import { createMessage, SONNET, type LlmContext } from "./research/llm";
+import { isFatalResearchError } from "./research/responses";
 import fs from "fs";
 import path from "path";
 import { wordOverlapScore } from "./rosettaSearch";
@@ -82,7 +83,7 @@ async function searchAtlas(query: string): Promise<AtlasConceptRaw[]> {
             }),
         });
         if (!res.ok) {
-            console.warn(`[omapSearch] Atlas API returned ${res.status} for query: "${query}"`);
+            console.warn(`[omapSearch] Atlas API returned ${res.status}`);
             throw new Error(`Atlas API ${res.status}`);
         }
         const data = await res.json() as AtlasConceptRaw[];
@@ -96,17 +97,17 @@ async function searchAtlas(query: string): Promise<AtlasConceptRaw[]> {
 }
 
 export async function runOmapSearch(
+    ctx: LlmContext,
     description: string,
     exclude: number[] = []
 ): Promise<OmapSearchResponse> {
     const excludeSet = new Set(exclude);
-    const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
 
     let searchTerms: string[] = [];
 
     try {
-        const msg = await client.messages.create({
-            model: "claude-sonnet-4-6",
+        const msg = await createMessage(ctx, {
+            model: SONNET,
             max_tokens: 512,
             temperature: 0,
             messages: [
@@ -130,7 +131,7 @@ Tips:
 - Keep each term short (1-4 words); do NOT use the full raw description as a term`,
                 },
             ],
-        });
+        }, 45_000);
 
         const text = msg.content[0];
         if (text.type === "text") {
@@ -139,6 +140,7 @@ Tips:
             searchTerms = Array.isArray(parsed.searchTerms) ? parsed.searchTerms.slice(0, 4) : [];
         }
     } catch (err) {
+        if (isFatalResearchError(err)) throw err;
         console.warn("[omapSearch] LLM term extraction failed:", err instanceof Error ? err.message : String(err));
     }
 

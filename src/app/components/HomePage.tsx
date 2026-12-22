@@ -8,6 +8,7 @@ import DataElementSearch from "./DataElementSearch";
 import DataCategorySearch from "./DataCategorySearch";
 import ResearchAssistant from "./ResearchAssistant";
 import Rosetta from "./Rosetta";
+import { useResearchSession } from "@/hooks/useResearchSession";
 import { IMPACT_API_BASE, DATA_STRUCTURES } from "@/const";
 import type { DataStructure, DataElement, CustomTag } from "@/types";
 import { getNdaPublishedShortNames, isDraftStructure } from "@/lib/ndaPublishedStructures";
@@ -68,6 +69,9 @@ const HomePage = () => {
 
     const [isLoading, setIsLoading] = useState(true);
     const [activeTab, setActiveTab] = useState<TabValue>(Tabs.DICTIONARY);
+    const researchSession = useResearchSession(
+        activeTab === Tabs.RESEARCH || activeTab === Tabs.ROSETTA,
+    );
 
     // Database filter state
     const [databaseFilterEnabled, setDatabaseFilterEnabled] = useState(true);
@@ -1443,6 +1447,7 @@ const HomePage = () => {
 
             <div className={activeTab === Tabs.RESEARCH ? "block" : "hidden"}>
                 <ResearchAssistant
+                    session={researchSession}
                     databaseStructures={databaseStructures}
                     databaseSites={databaseSites}
                     databaseFilterEnabled={databaseFilterEnabled}
@@ -1459,6 +1464,7 @@ const HomePage = () => {
 
             <div className={activeTab === Tabs.ROSETTA ? "block" : "hidden"}>
                 <Rosetta
+                    session={researchSession}
                     databaseStructures={databaseStructures}
                     databaseElementNames={new Set(databaseElements.keys())}
                     loadingDatabaseStructures={loadingDatabaseStructures}
