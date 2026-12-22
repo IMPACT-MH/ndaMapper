@@ -1,4 +1,5 @@
 import "server-only";
+import http from "http";
 import https from "https";
 import { NextResponse } from "next/server";
 
@@ -14,7 +15,7 @@ const CORS_HEADERS: Record<string, string> = {
 };
 
 /**
- * Makes an HTTPS request with proper SSL handling
+ * Makes an HTTPS request with proper SSL handling (or plain HTTP for http:// URLs)
  */
 export function makeHttpsRequest(
   url: string,
@@ -24,14 +25,15 @@ export function makeHttpsRequest(
     const urlObj = new URL(url);
     const requestOptions = {
       hostname: urlObj.hostname,
-      port: urlObj.port || 443,
+      port: urlObj.port || (urlObj.protocol === "http:" ? 80 : 443),
       path: urlObj.pathname + urlObj.search,
       method: options.method || "GET",
       headers: options.headers || {},
       rejectUnauthorized: false, // Allow self-signed certificates
     };
 
-    const req = https.request(requestOptions, (res) => {
+    const { request } = urlObj.protocol === "http:" ? http : https;
+    const req = request(requestOptions, (res) => {
       let data = "";
 
       res.on("data", (chunk: Buffer) => {

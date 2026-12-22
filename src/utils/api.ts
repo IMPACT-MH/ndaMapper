@@ -1,3 +1,4 @@
+import { sendEdit } from "@/lib/editClient";
 import { ApiError } from "@/types";
 import type { CustomTag, AuditEntry, AuditAction, DataStructure } from "@/types";
 
@@ -85,8 +86,7 @@ export const fetchTags = async (apiBaseUrl = "/api/v1"): Promise<CustomTag[]> =>
  */
 export const createTag = async (
   name: string,
-  tagType: string,
-  apiBaseUrl = "/api/v1"
+  tagType: string
 ): Promise<CustomTag> => {
   const trimmedName = name ? name.trim() : "";
   if (!trimmedName) {
@@ -99,14 +99,7 @@ export const createTag = async (
     throw new Error("Tag name cannot contain colons");
   }
 
-  const newTag = await apiCall(
-    "/tags",
-    {
-      method: "POST",
-      body: JSON.stringify({ name, tagType }),
-    },
-    apiBaseUrl
-  );
+  const newTag = await sendEdit("POST", "/tags", { name, tagType });
 
   const tag = newTag as CustomTag | null;
   if (!tag || !tag.id) {
@@ -121,8 +114,7 @@ export const createTag = async (
  */
 export const updateTag = async (
   tagId: string,
-  newName: string,
-  apiBaseUrl = "/api/v1"
+  newName: string
 ): Promise<CustomTag> => {
   if (!newName || !newName.trim()) {
     throw new Error("Tag name cannot be empty");
@@ -139,44 +131,28 @@ export const updateTag = async (
     throw new Error("Tag name cannot be empty");
   }
 
-  const updated = await apiCall(
-    `/tags/${tagId}`,
-    {
-      method: "PUT",
-      body: JSON.stringify({ name: newName }),
-    },
-    apiBaseUrl
-  );
-
-  return updated as CustomTag;
+  return (await sendEdit("PUT", `/tags/${tagId}`, { name: newName })) as CustomTag;
 };
 
 /**
  * Delete a tag
  */
-export const deleteTag = async (
-  tagId: string,
-  apiBaseUrl = "/api/v1"
-): Promise<void> => {
-  await apiCall(`/tags/${tagId}`, { method: "DELETE" }, apiBaseUrl);
+export const deleteTag = async (tagId: string): Promise<void> => {
+  await sendEdit("DELETE", `/tags/${tagId}`);
 };
 
 /**
  * Assign a tag to a data structure
  */
-export const assignTag = async (
-  tagId: string,
-  dataStructureId: string | number,
-  apiBaseUrl = "/api/v1"
-): Promise<void> => {
-  await apiCall(
-    "/tags/assign",
-    {
-      method: "POST",
-      body: JSON.stringify({ tagId, DataStructureID: dataStructureId }),
-    },
-    apiBaseUrl
-  );
+export const assignTag = async (tagId: string, dataStructureId: string | number): Promise<void> => {
+  await sendEdit("POST", "/tags/assign", { tagId, DataStructureID: dataStructureId });
+};
+
+/**
+ * Remove a tag from a data structure
+ */
+export const removeTag = async (tagId: string, dataStructureId: string | number): Promise<void> => {
+  await sendEdit("POST", "/tags/remove", { tagId, DataStructureID: dataStructureId });
 };
 
 /**
@@ -239,17 +215,9 @@ export const fetchAuditLogs = async (
  */
 export const updateStructureTitle = async (
   dataStructureId: string | number,
-  newTitle: string,
-  apiBaseUrl = "/api/v1"
+  newTitle: string
 ): Promise<void> => {
-  await apiCall(
-    `/data-structures/${dataStructureId}/title`,
-    {
-      method: "PUT",
-      body: JSON.stringify({ title: newTitle }),
-    },
-    apiBaseUrl
-  );
+  await sendEdit("PUT", `/data-structures/${dataStructureId}/title`, { title: newTitle });
 };
 
 /**

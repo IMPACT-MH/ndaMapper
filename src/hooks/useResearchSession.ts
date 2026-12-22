@@ -16,7 +16,7 @@ export interface ResearchSessionState {
   reload: () => void;
 }
 
-/** Access state shared by the AI tabs. Nothing is requested until one is opened. */
+/** Access state shared by the AI tabs and the editing dialog. Nothing is requested until one is opened. */
 export function useResearchSession(active: boolean): ResearchSessionState {
   const [status, setStatus] = useState<ResearchSessionStatus | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);

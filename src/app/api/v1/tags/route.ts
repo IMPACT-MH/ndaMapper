@@ -1,4 +1,4 @@
-import { NextRequest, NextResponse } from "next/server";
+import { NextResponse } from "next/server";
 import {
   makeHttpsRequest,
   buildApiUrl,
@@ -47,32 +47,6 @@ export async function GET(): Promise<NextResponse> {
       );
     }
     return createErrorResponse("Failed to fetch tags", 500, msg);
-  }
-}
-
-export async function POST(request: NextRequest): Promise<NextResponse> {
-  try {
-    const body = await request.json();
-    const response = await makeHttpsRequest(buildApiUrl("/tags"), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-      timeout: 30000,
-    });
-
-    if (!response.ok) {
-      throw new Error(`HTTP error! status: ${response.status}`);
-    }
-
-    const data = await response.json();
-    return createSuccessResponse(data);
-  } catch (error) {
-    console.error("Error creating tag:", error);
-    return createErrorResponse(
-      "Failed to create tag",
-      500,
-      error instanceof Error ? error.message : String(error)
-    );
   }
 }
 

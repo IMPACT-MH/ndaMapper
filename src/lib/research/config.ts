@@ -33,6 +33,8 @@ const NUMBER_DEFAULTS = {
   RESEARCH_RATE_ROSETTA_PER_MIN_SESSION: 30,
   RESEARCH_RATE_ROSETTA_PER_MIN_IP: 60,
   RESEARCH_RATE_PUBMED_PER_MIN_IP: 30,
+  RESEARCH_RATE_EDITS_PER_MIN_SESSION: 120,
+  RESEARCH_RATE_EDITS_PER_MIN_IP: 240,
   RESEARCH_CONCURRENCY_SESSION: 2,
   RESEARCH_CONCURRENCY_IP: 4,
   RESEARCH_CONCURRENCY_GLOBAL: 8,
@@ -84,6 +86,11 @@ export function enabledRoutes(): GatedRoute[] {
   return ALL_GATED_ROUTES.filter((r) => names.includes(r));
 }
 
+/** Where edits are sent. Must not be the public site address, which refuses them. */
+export function backendApiUrl(): string {
+  return (process.env.BACKEND_API_URL?.trim() || "http://localhost:8080/v1").replace(/\/+$/, "");
+}
+
 export interface ResearchSecrets {
   accessCode: string;
   sessionSecret: string;
@@ -109,7 +116,7 @@ export function loadSecrets(): ResearchSecrets | null {
   if (!/^https?:\/\//.test(appOrigin)) problems.push("APP_ORIGIN (for example https://host)");
   if (!usageDbPath) problems.push("RESEARCH_USAGE_DB_PATH");
   if (problems.length > 0) {
-    warnOnce(`AI features are disabled. Missing or invalid: ${problems.join(", ")}`);
+    warnOnce(`AI features and editing are disabled. Missing or invalid: ${problems.join(", ")}`);
     return null;
   }
   return { accessCode, sessionSecret, appOrigin, usageDbPath };
@@ -118,7 +125,7 @@ export function loadSecrets(): ResearchSecrets | null {
 export function requireSecrets(): ResearchSecrets {
   const secrets = loadSecrets();
   if (!secrets) {
-    throw new ResearchError(503, "not_configured", "AI features are not configured on this server.");
+    throw new ResearchError(503, "not_configured", "Access codes are not set up on this server.");
   }
   return secrets;
 }

@@ -6,6 +6,7 @@ import DataStructureSearch from "./DataStructureSearch";
 import CSVHeaderAnalyzer from "./CSVHeaderAnalyzer";
 import DataElementSearch from "./DataElementSearch";
 import DataCategorySearch from "./DataCategorySearch";
+import EditAccessDialog from "./EditAccessDialog";
 import ResearchAssistant from "./ResearchAssistant";
 import Rosetta from "./Rosetta";
 import { useResearchSession } from "@/hooks/useResearchSession";
@@ -69,8 +70,9 @@ const HomePage = () => {
 
     const [isLoading, setIsLoading] = useState(true);
     const [activeTab, setActiveTab] = useState<TabValue>(Tabs.DICTIONARY);
+    const [editDialogOpen, setEditDialogOpen] = useState(false);
     const researchSession = useResearchSession(
-        activeTab === Tabs.RESEARCH || activeTab === Tabs.ROSETTA,
+        activeTab === Tabs.RESEARCH || activeTab === Tabs.ROSETTA || editDialogOpen,
     );
 
     // Database filter state
@@ -1477,6 +1479,12 @@ const HomePage = () => {
                     onStructureSearch={handleElementDetailStructureSelect}
                 />
             </div>
+
+            <EditAccessDialog
+                session={researchSession}
+                open={editDialogOpen}
+                onOpenChange={setEditDialogOpen}
+            />
         </div>
     );
 };

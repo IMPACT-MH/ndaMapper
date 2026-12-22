@@ -1,7 +1,7 @@
 // @ts-nocheck
 "use client";
 
-import { useState, useEffect, useMemo, useCallback } from "react";
+import { useState, useEffect, useMemo, useCallback, useRef } from "react";
 import Image from "next/image";
 import {
     Search,
@@ -15,7 +15,6 @@ import {
 import { IMPACT_API_BASE, DATA_STRUCTURES } from "@/const";
 import { getDataTypeTooltip, DATA_TYPE_DESCRIPTIONS } from "@/utils/dataTypeDescriptions";
 import { isDraftStructure } from "@/lib/ndaPublishedStructures";
-import CategoryTagManagement from "./CategoryTagManagement";
 import AuditTrail from "./AuditTrail";
 import {
     fetchTags as apiFetchTags,
@@ -23,15 +22,27 @@ import {
     updateTag as apiUpdateTag,
     deleteTag as apiDeleteTag,
     assignTag as apiAssignTag,
+    removeTag as apiRemoveTag,
     fetchTagDataStructures,
     logAuditEvent,
     fetchAuditLogs,
     updateStructureTitle,
 } from "@/utils/api";
+import { EditCancelledError, ensureEditAccess, sendEdit } from "@/lib/editClient";
 
 // Mask NDA data types that are too broad to be useful as filter labels
 const getDisplayDataType = (dataType) =>
     dataType === "Clinical Assessments" ? "Uncategorized" : dataType;
+
+const NO_CONFIRMATION = {
+    isOpen: false,
+    type: null,
+    itemName: null,
+    itemId: null,
+    structureShortName: null,
+    structureCount: 0,
+    onConfirm: null,
+};
 
 const DataCategorySearch = ({
     onStructureSelect,
@@ -128,15 +139,8 @@ const DataCategorySearch = ({
     const [modalLoading, setModalLoading] = useState(false);
 
     // Delete confirmation modal state
-    const [deleteConfirmModal, setDeleteConfirmModal] = useState({
-        isOpen: false,
-        type: null, // 'tag', 'category', 'dataType'
-        itemName: null,
-        itemId: null,
-        structureShortName: null,
-        structureCount: 0, // Number of structures this item is attached to
-        onConfirm: null,
-    });
+    const [deleteConfirmModal, setDeleteConfirmModal] = useState(NO_CONFIRMATION);
+    const closeDeleteConfirmModal = () => setDeleteConfirmModal(NO_CONFIRMATION);
 
     // state variables for categories tags
     const [availableTags, setAvailableTags] = useState([]);
@@ -1215,333 +1219,149 @@ const DataCategorySearch = ({
         }
     };
 
-    const removeOriginalCategory = async (structureShortName, categoryName) => {
-        // Check if this is a custom tag (not an NDA category)
-        const isCustomTag = availableTags.some(
-            (tag) => tag.name === categoryName,
-        );
-        // Only show confirmation modal for custom tags
-        if (isCustomTag) {
-            // Count how many structures have this category
-            let structureCount = 0;
-            (Array.isArray(allStructures)
-                ? allStructures
-                : Object.values(allStructures)
-            ).forEach((structure) => {
-                if (
-                    structure.categories &&
-                    structure.categories.includes(categoryName)
-                ) {
-                    structureCount++;
-                }
-            });
+    const getDataStructureId = (structureShortName) => {
+        const structure = dataStructuresMap[structureShortName];
+        return structure?.dataStructureId || structure?.id || structure?.DataStructureID;
+    };
 
-            // Show confirmation modal
-            setDeleteConfirmModal({
-                isOpen: true,
-                type: "category",
-                itemName: categoryName,
-                itemId: null,
-                structureShortName: structureShortName,
-                structureCount: structureCount,
-                onConfirm: async () => {
-                    try {
-                        // Update local state immediately
-                        setRemovedOriginalCategories((prev) => {
-                            const updated = { ...prev };
-                            if (!updated[structureShortName]) {
-                                updated[structureShortName] = new Set();
-                            }
-                            updated[structureShortName].add(categoryName);
-                            return updated;
-                        });
-
-                        // Save to backend using tags API
-                        const tagName = `REMOVED_CATEGORY:${structureShortName}:${categoryName}`;
-
-                        // Check if tag already exists
-                        const tagsResponse = await fetch(`${apiBaseUrl}/tags`);
-                        if (tagsResponse.ok) {
-                            const allTags = await tagsResponse.json();
-                            const existingTag = allTags.find(
-                                (tag) =>
-                                    tag.name === tagName &&
-                                    tag.tagType === "Removed Category",
-                            );
-
-                            if (!existingTag) {
-                                // Create the tag
-                                const createResponse = await fetch(
-                                    `${apiBaseUrl}/tags`,
-                                    {
-                                        method: "POST",
-                                        headers: {
-                                            "Content-Type": "application/json",
-                                        },
-                                        body: JSON.stringify({
-                                            name: tagName,
-                                            tagType: "Removed Category",
-                                            description: `Removed category ${categoryName} from structure ${structureShortName}`,
-                                        }),
-                                    },
-                                );
-
-                                if (createResponse.ok) {
-                                    const newTag = await createResponse.json();
-                                    const existingStructure = dataStructuresMap[structureShortName];
-                                    const dataStructureId = existingStructure?.dataStructureId || existingStructure?.id || existingStructure?.DataStructureID;
-                                    await apiAssignTag(
-                                        newTag.id,
-                                        dataStructureId,
-                                        apiBaseUrl,
-                                    );
-                                }
-                            }
-                        }
-
-                        // Close modal on success
-                        setDeleteConfirmModal({
-                            isOpen: false,
-                            type: null,
-                            itemName: null,
-                            itemId: null,
-                            structureShortName: null,
-                            structureCount: 0,
-                            onConfirm: null,
-                        });
-                    } catch (err) {
-                        console.error("Error removing category:", err);
-                        setModalError(
-                            `Failed to remove category: ${err.message}`,
-                        );
-                    }
-                },
-            });
-            return; // Exit early for custom tags
-        }
-
-        // For NDA categories, remove directly without confirmation
-        try {
-            // Update local state immediately
+    // Hides or restores an original NDA category, or the original data type when
+    // categoryName is null. The backend stores this as a specially named tag.
+    // Undoes the on-screen change and rethrows if it could not be saved.
+    const setOriginalHidden = async (structureShortName, categoryName, hidden) => {
+        const show = (isHidden) => {
+            if (categoryName === null) {
+                setRemovedOriginalDataTypes((prev) => {
+                    const updated = { ...prev };
+                    if (isHidden) updated[structureShortName] = true;
+                    else delete updated[structureShortName];
+                    return updated;
+                });
+                return;
+            }
             setRemovedOriginalCategories((prev) => {
                 const updated = { ...prev };
-                if (!updated[structureShortName]) {
-                    updated[structureShortName] = new Set();
-                }
-                updated[structureShortName].add(categoryName);
+                const names = new Set(prev[structureShortName]);
+                if (isHidden) names.add(categoryName);
+                else names.delete(categoryName);
+                if (names.size > 0) updated[structureShortName] = names;
+                else delete updated[structureShortName];
                 return updated;
             });
+        };
+        const marker =
+            categoryName === null
+                ? {
+                      name: `REMOVED_DATATYPE:${structureShortName}`,
+                      tagType: "Removed Data Type",
+                      description: `Removed data type from structure ${structureShortName}`,
+                  }
+                : {
+                      name: `REMOVED_CATEGORY:${structureShortName}:${categoryName}`,
+                      tagType: "Removed Category",
+                      description: `Removed category ${categoryName} from structure ${structureShortName}`,
+                  };
 
-            // Save to backend using tags API
-            const tagName = `REMOVED_CATEGORY:${structureShortName}:${categoryName}`;
-
-            // Check if tag already exists
-            const tagsResponse = await fetch(`${apiBaseUrl}/tags`);
-            if (tagsResponse.ok) {
-                const allTags = await tagsResponse.json();
-                const existingTag = allTags.find(
-                    (tag) =>
-                        tag.name === tagName &&
-                        tag.tagType === "Removed Category",
-                );
-
-                if (!existingTag) {
-                    // Create the tag
-                    const createResponse = await fetch(`${apiBaseUrl}/tags`, {
-                        method: "POST",
-                        headers: {
-                            "Content-Type": "application/json",
-                        },
-                        body: JSON.stringify({
-                            name: tagName,
-                            tagType: "Removed Category",
-                            description: `Removed category ${categoryName} from structure ${structureShortName}`,
-                        }),
-                    });
-
-                    if (createResponse.ok) {
-                        const newTag = await createResponse.json();
-                        // Assign tag to the structure
-                        const existingStructure =
-                            dataStructuresMap[structureShortName];
-                        const dataStructureId =
-                            existingStructure?.dataStructureId ||
-                            existingStructure?.id ||
-                            existingStructure?.DataStructureID;
-                        await apiAssignTag(
-                            newTag.id,
-                            dataStructureId,
-                            apiBaseUrl,
-                        );
-                    }
-                }
+        show(hidden);
+        try {
+            const existing = (await apiFetchTags(apiBaseUrl)).find(
+                (tag) => tag.name === marker.name && tag.tagType === marker.tagType,
+            );
+            // Hidden items are looked up by tag name, so linking the tag to the
+            // structure is not essential and its failure is only logged
+            const logLinkError = (err) => console.error("Could not update the link for a hidden item:", err);
+            if (hidden && !existing) {
+                const newTag = await sendEdit("POST", "/tags", marker);
+                await apiAssignTag(newTag.id, getDataStructureId(structureShortName)).catch(logLinkError);
+            } else if (!hidden && existing) {
+                await apiRemoveTag(existing.id, getDataStructureId(structureShortName)).catch((err) => {
+                    if (err instanceof EditCancelledError) throw err;
+                    logLinkError(err);
+                });
+                await apiDeleteTag(existing.id);
             }
         } catch (err) {
-            console.error("Error removing category:", err);
-            setModalError(`Failed to remove category: ${err.message}`);
+            show(!hidden);
+            throw err;
         }
     };
 
+    const restoreOriginal = async (structureShortName, categoryName) => {
+        try {
+            await setOriginalHidden(structureShortName, categoryName, false);
+        } catch (err) {
+            console.error("Error restoring original value:", err);
+            setModalError(`Failed to restore: ${err.message}`);
+        }
+    };
+
+    const removeOriginalCategory = async (structureShortName, categoryName) => {
+        const hide = async () => {
+            try {
+                await setOriginalHidden(structureShortName, categoryName, true);
+            } catch (err) {
+                console.error("Error removing category:", err);
+                setModalError(`Failed to remove category: ${err.message}`);
+            }
+        };
+
+        // Only custom tags need confirmation; NDA categories are hidden directly
+        if (!availableTags.some((tag) => tag.name === categoryName)) {
+            await hide();
+            return;
+        }
+        const structures = Array.isArray(allStructures)
+            ? allStructures
+            : Object.values(allStructures);
+        setDeleteConfirmModal({
+            isOpen: true,
+            type: "category",
+            itemName: categoryName,
+            itemId: null,
+            structureShortName: structureShortName,
+            structureCount: structures.filter((structure) =>
+                structure.categories?.includes(categoryName),
+            ).length,
+            onConfirm: async () => {
+                closeDeleteConfirmModal();
+                await hide();
+            },
+        });
+    };
+
     const removeOriginalDataType = async (structureShortName) => {
-        // Get the data type name from the structure
+        const hide = async () => {
+            try {
+                await setOriginalHidden(structureShortName, null, true);
+            } catch (err) {
+                console.error("Error removing data type:", err);
+                setModalError(`Failed to remove data type: ${err.message}`);
+            }
+        };
+
+        // Only custom tags need confirmation; NDA data types are hidden directly
         const dataTypeName =
             dataStructuresMap[structureShortName]?.dataType || "this data type";
-
-        // Check if this is a custom tag (not an NDA data type)
-        const isCustomTag = availableDataTypeTags.some(
-            (tag) => tag.name === dataTypeName,
-        );
-        // Only show confirmation modal for custom tags
-        if (isCustomTag) {
-            // Count how many structures have this data type
-            let structureCount = 0;
-            (Array.isArray(allStructures)
-                ? allStructures
-                : Object.values(allStructures)
-            ).forEach((structure) => {
-                if (getDisplayDataType(structure.dataType) === dataTypeName) {
-                    structureCount++;
-                }
-            });
-
-            // Show confirmation modal
-            setDeleteConfirmModal({
-                isOpen: true,
-                type: "dataType",
-                itemName: dataTypeName,
-                itemId: null,
-                structureShortName: structureShortName,
-                structureCount: structureCount,
-                onConfirm: async () => {
-                    try {
-                        // Update local state immediately
-                        setRemovedOriginalDataTypes((prev) => {
-                            const updated = { ...prev };
-                            updated[structureShortName] = true;
-                            return updated;
-                        });
-
-                        // Save to backend using tags API
-                        const tagName = `REMOVED_DATATYPE:${structureShortName}`;
-
-                        // Check if tag already exists
-                        const tagsResponse = await fetch(`${apiBaseUrl}/tags`);
-                        if (tagsResponse.ok) {
-                            const allTags = await tagsResponse.json();
-                            const existingTag = allTags.find(
-                                (tag) =>
-                                    tag.name === tagName &&
-                                    tag.tagType === "Removed Data Type",
-                            );
-
-                            if (!existingTag) {
-                                // Create the tag
-                                const createResponse = await fetch(
-                                    `${apiBaseUrl}/tags`,
-                                    {
-                                        method: "POST",
-                                        headers: {
-                                            "Content-Type": "application/json",
-                                        },
-                                        body: JSON.stringify({
-                                            name: tagName,
-                                            tagType: "Removed Data Type",
-                                            description: `Removed data type from structure ${structureShortName}`,
-                                        }),
-                                    },
-                                );
-
-                                if (createResponse.ok) {
-                                    const newTag = await createResponse.json();
-                                    const existingStructure = dataStructuresMap[structureShortName];
-                                    const dataStructureId = existingStructure?.dataStructureId || existingStructure?.id || existingStructure?.DataStructureID;
-                                    await apiAssignTag(
-                                        newTag.id,
-                                        dataStructureId,
-                                        apiBaseUrl,
-                                    );
-                                }
-                            }
-                        }
-
-                        // Close modal on success
-                        setDeleteConfirmModal({
-                            isOpen: false,
-                            type: null,
-                            itemName: null,
-                            itemId: null,
-                            structureShortName: null,
-                            structureCount: 0,
-                            onConfirm: null,
-                        });
-                    } catch (err) {
-                        console.error("Error removing data type:", err);
-                        setModalError(
-                            `Failed to remove data type: ${err.message}`,
-                        );
-                    }
-                },
-            });
-            return; // Exit early for custom tags
+        if (!availableDataTypeTags.some((tag) => tag.name === dataTypeName)) {
+            await hide();
+            return;
         }
-
-        // For NDA data types, remove directly without confirmation
-        try {
-            // Update local state immediately
-            setRemovedOriginalDataTypes((prev) => {
-                const updated = { ...prev };
-                updated[structureShortName] = true;
-                return updated;
-            });
-
-            // Save to backend using tags API
-            const tagName = `REMOVED_DATATYPE:${structureShortName}`;
-
-            // Check if tag already exists
-            const tagsResponse = await fetch(`${apiBaseUrl}/tags`);
-            if (tagsResponse.ok) {
-                const allTags = await tagsResponse.json();
-                const existingTag = allTags.find(
-                    (tag) =>
-                        tag.name === tagName &&
-                        tag.tagType === "Removed Data Type",
-                );
-
-                if (!existingTag) {
-                    // Create the tag
-                    const createResponse = await fetch(`${apiBaseUrl}/tags`, {
-                        method: "POST",
-                        headers: {
-                            "Content-Type": "application/json",
-                        },
-                        body: JSON.stringify({
-                            name: tagName,
-                            tagType: "Removed Data Type",
-                            description: `Removed data type from structure ${structureShortName}`,
-                        }),
-                    });
-
-                    if (createResponse.ok) {
-                        const newTag = await createResponse.json();
-                        // Assign tag to the structure
-                        const existingStructure =
-                            dataStructuresMap[structureShortName];
-                        const dataStructureId =
-                            existingStructure?.dataStructureId ||
-                            existingStructure?.id ||
-                            existingStructure?.DataStructureID;
-                        await apiAssignTag(
-                            newTag.id,
-                            dataStructureId,
-                            apiBaseUrl,
-                        );
-                    }
-                }
-            }
-        } catch (err) {
-            console.error("Error removing data type:", err);
-            setModalError(`Failed to remove data type: ${err.message}`);
-        }
+        const structures = Array.isArray(allStructures)
+            ? allStructures
+            : Object.values(allStructures);
+        setDeleteConfirmModal({
+            isOpen: true,
+            type: "dataType",
+            itemName: dataTypeName,
+            itemId: null,
+            structureShortName: structureShortName,
+            structureCount: structures.filter(
+                (structure) => getDisplayDataType(structure.dataType) === dataTypeName,
+            ).length,
+            onConfirm: async () => {
+                closeDeleteConfirmModal();
+                await hide();
+            },
+        });
     };
 
     const downloadApiAsCsv = async () => {
@@ -1733,9 +1553,7 @@ const DataCategorySearch = ({
             // Preserve the name as-is (spaces allowed, only trimmed for validation)
             const newTag = await apiCreateTag(
                 nameToUse, // Keep original with spaces
-                "Category",
-                apiBaseUrl,
-            );
+                "Category");
 
             // Log audit event
             await logAuditEvent(
@@ -1814,9 +1632,7 @@ const DataCategorySearch = ({
             // Preserve the name as-is (spaces allowed, only trimmed for validation)
             const newTag = await apiCreateTag(
                 nameToUse, // Keep original with spaces
-                "Data Type",
-                apiBaseUrl,
-            );
+                "Data Type");
 
             // Log audit event
             await logAuditEvent(
@@ -1869,6 +1685,7 @@ const DataCategorySearch = ({
         }
     };
 
+    const savingTagRename = useRef(false);
     const updateTag = async (tagId, newName, isDataType = false) => {
         if (!newName.trim()) {
             setEditingCategoryTagId(null);
@@ -1876,6 +1693,10 @@ const DataCategorySearch = ({
             return;
         }
 
+        // Enter and the blur that follows it (for example when the access code
+        // dialog takes focus) must not save the same rename twice
+        if (savingTagRename.current) return;
+        savingTagRename.current = true;
         try {
             // Find old tag name before updating
             let oldName;
@@ -1888,7 +1709,13 @@ const DataCategorySearch = ({
                 oldName = oldTag?.name;
             }
 
-            const updatedTag = await apiUpdateTag(tagId, newName, apiBaseUrl);
+            if (newName.trim() === oldName) {
+                setEditingCategoryTagId(null);
+                setEditingDataTypeTagId(null);
+                return;
+            }
+
+            const updatedTag = await apiUpdateTag(tagId, newName);
             const updatedName = updatedTag.name;
 
             // Log audit event
@@ -1975,6 +1802,8 @@ const DataCategorySearch = ({
         } catch (err) {
             console.error("Error updating tag:", err);
             alert(`Failed to update tag: ${err.message}`);
+        } finally {
+            savingTagRename.current = false;
         }
     };
 
@@ -2013,6 +1842,7 @@ const DataCategorySearch = ({
             structureShortName: null,
             structureCount: structureCount,
             onConfirm: async () => {
+                closeDeleteConfirmModal(); // errors are shown in the window behind it
                 try {
                     // Find the tag to determine its type and name before removing
                     const categoryTag = availableTags.find(
@@ -2026,7 +1856,7 @@ const DataCategorySearch = ({
                     const tagNameToLog = tagToDelete?.name || "unknown";
                     const tagTypeToLog = isDataType ? "Data Type" : "Category";
 
-                    await apiDeleteTag(tagId, apiBaseUrl);
+                    await apiDeleteTag(tagId);
 
                     // Log audit event
                     await logAuditEvent(
@@ -2089,16 +1919,6 @@ const DataCategorySearch = ({
                         return updated;
                     });
 
-                    // Close modal on success
-                    setDeleteConfirmModal({
-                        isOpen: false,
-                        type: null,
-                        itemName: null,
-                        itemId: null,
-                        structureShortName: null,
-                        structureCount: 0,
-                        onConfirm: null,
-                    });
                 } catch (err) {
                     console.error("Error deleting tag:", err);
                     setModalError(`Failed to delete tag: ${err.message}`);
@@ -2147,7 +1967,24 @@ const DataCategorySearch = ({
         }
     };
 
-    const handleOpenCategoriesModal = (structure) => {
+    // Tags can finish loading while the access code dialog is open, so the
+    // windows start from the latest ones. Saving removes only tags that were
+    // shown when the window opened, never ones that loaded afterwards.
+    const latestTags = useRef({ structureTags, structureDataTypeTags });
+    latestTags.current = { structureTags, structureDataTypeTags };
+    const openedTagIds = useRef(new Set());
+
+    // Only the most recent click may open something once access is confirmed
+    const lastEditClick = useRef(0);
+    const canStartEdit = async () => {
+        const click = ++lastEditClick.current;
+        return (await ensureEditAccess()) && click === lastEditClick.current;
+    };
+
+    const handleOpenCategoriesModal = async (structure) => {
+        if (!(await canStartEdit())) return;
+        const { structureTags } = latestTags.current;
+        openedTagIds.current = new Set((structureTags[structure.shortName] || []).map((t) => t.id));
         setModalStructure(structure);
         setIsCategoriesModalOpen(true);
         setModalError(null);
@@ -2174,7 +2011,10 @@ const DataCategorySearch = ({
         }
     };
 
-    const handleOpenDataTypesModal = (structure) => {
+    const handleOpenDataTypesModal = async (structure) => {
+        if (!(await canStartEdit())) return;
+        const { structureDataTypeTags } = latestTags.current;
+        openedTagIds.current = new Set((structureDataTypeTags[structure.shortName] || []).map((t) => t.id));
         setModalStructure(structure);
         setIsDataTypesModalOpen(true);
         setModalError(null);
@@ -2191,7 +2031,8 @@ const DataCategorySearch = ({
         }
     };
 
-    const startTitleEdit = (structure) => {
+    const startTitleEdit = async (structure) => {
+        if (!(await canStartEdit())) return;
         setEditingTitleFor(structure.shortName);
         setEditingTitleValue(titleOverrides[structure.shortName] || structure.title);
     };
@@ -2205,10 +2046,16 @@ const DataCategorySearch = ({
             dataStructuresMap[structure.shortName?.toLowerCase()]?.dataStructureId;
         if (!dataStructureId) return;
         try {
-            await updateStructureTitle(dataStructureId, newTitle, apiBaseUrl);
+            await updateStructureTitle(dataStructureId, newTitle);
             setTitleOverrides((prev) => ({ ...prev, [structure.shortName]: newTitle }));
         } catch (err) {
             console.error("Failed to update title:", err);
+            alert(`Failed to update title: ${err.message}`);
+            // Reopen the box so the typed title is not lost
+            if (!(err instanceof EditCancelledError)) {
+                setEditingTitleValue(newTitle);
+                setEditingTitleFor(structure.shortName);
+            }
         }
     };
 
@@ -3491,108 +3338,7 @@ const DataCategorySearch = ({
                                                                                     .checked
                                                                             ) {
                                                                                 // Restore category
-                                                                                const restoreCategory =
-                                                                                    async () => {
-                                                                                        // Update local state
-                                                                                        setRemovedOriginalCategories(
-                                                                                            (
-                                                                                                prev,
-                                                                                            ) => {
-                                                                                                const updated =
-                                                                                                    {
-                                                                                                        ...prev,
-                                                                                                    };
-                                                                                                if (
-                                                                                                    updated[
-                                                                                                        modalStructure
-                                                                                                            .shortName
-                                                                                                    ]
-                                                                                                ) {
-                                                                                                    updated[
-                                                                                                        modalStructure
-                                                                                                            .shortName
-                                                                                                    ].delete(
-                                                                                                        cat,
-                                                                                                    );
-                                                                                                    if (
-                                                                                                        updated[
-                                                                                                            modalStructure
-                                                                                                                .shortName
-                                                                                                        ]
-                                                                                                            .size ===
-                                                                                                        0
-                                                                                                    ) {
-                                                                                                        delete updated[
-                                                                                                            modalStructure
-                                                                                                                .shortName
-                                                                                                        ];
-                                                                                                    }
-                                                                                                }
-                                                                                                return updated;
-                                                                                            },
-                                                                                        );
-
-                                                                                        // Delete tag from backend
-                                                                                        try {
-                                                                                            const tagName = `REMOVED_CATEGORY:${modalStructure.shortName}:${cat}`;
-                                                                                            const tagsResponse =
-                                                                                                await fetch(
-                                                                                                    `${apiBaseUrl}/tags`,
-                                                                                                );
-                                                                                            if (
-                                                                                                tagsResponse.ok
-                                                                                            ) {
-                                                                                                const allTags =
-                                                                                                    await tagsResponse.json();
-                                                                                                const tagToDelete =
-                                                                                                    allTags.find(
-                                                                                                        (
-                                                                                                            tag,
-                                                                                                        ) =>
-                                                                                                            tag.name ===
-                                                                                                                tagName &&
-                                                                                                            tag.tagType ===
-                                                                                                                "Removed Category",
-                                                                                                    );
-                                                                                                if (
-                                                                                                    tagToDelete
-                                                                                                ) {
-                                                                                                    // Remove tag from structure first
-                                                                                                    await fetch(
-                                                                                                        `${apiBaseUrl}/tags/remove`,
-                                                                                                        {
-                                                                                                            method: "POST",
-                                                                                                            headers:
-                                                                                                                {
-                                                                                                                    "Content-Type":
-                                                                                                                        "application/json",
-                                                                                                                },
-                                                                                                            body: JSON.stringify(
-                                                                                                                {
-                                                                                                                    tagId: tagToDelete.id,
-                                                                                                                    dataStructureShortName:
-                                                                                                                        modalStructure.shortName,
-                                                                                                                },
-                                                                                                            ),
-                                                                                                        },
-                                                                                                    );
-                                                                                                    // Delete the tag
-                                                                                                    await fetch(
-                                                                                                        `${apiBaseUrl}/tags/${tagToDelete.id}`,
-                                                                                                        {
-                                                                                                            method: "DELETE",
-                                                                                                        },
-                                                                                                    );
-                                                                                                }
-                                                                                            }
-                                                                                        } catch (err) {
-                                                                                            console.error(
-                                                                                                "Error restoring category:",
-                                                                                                err,
-                                                                                            );
-                                                                                        }
-                                                                                    };
-                                                                                restoreCategory();
+                                                                                void restoreOriginal(modalStructure.shortName, cat);
                                                                             } else {
                                                                                 // Check if removing this would leave at least one category
                                                                                 // Count: other visible original categories + selected custom tags + selected NDA categories
@@ -4347,57 +4093,14 @@ const DataCategorySearch = ({
 
                                                         if (!existingTag) {
                                                             // Create tag for this NDA category
-                                                            const createResponse =
-                                                                await fetch(
-                                                                    `${apiBaseUrl}/tags`,
-                                                                    {
-                                                                        method: "POST",
-                                                                        headers:
-                                                                            {
-                                                                                "Content-Type":
-                                                                                    "application/json",
-                                                                            },
-                                                                        body: JSON.stringify(
-                                                                            {
-                                                                                name: categoryName,
-                                                                                tagType:
-                                                                                    "Category",
-                                                                            },
-                                                                        ),
-                                                                    },
-                                                                );
-
-                                                            if (
-                                                                createResponse.ok
-                                                            ) {
-                                                                existingTag =
-                                                                    await createResponse.json();
-                                                                // Add to available tags and refresh
-                                                                setAvailableTags(
-                                                                    (prev) => [
-                                                                        ...prev,
-                                                                        existingTag,
-                                                                    ],
-                                                                );
-                                                                allTags.push(
-                                                                    existingTag,
-                                                                );
-                                                            } else {
-                                                                const errorText =
-                                                                    await createResponse
-                                                                        .text()
-                                                                        .catch(
-                                                                            () =>
-                                                                                "Unknown error",
-                                                                        );
-                                                                console.error(
-                                                                    `Failed to create tag for category ${categoryName}:`,
-                                                                    errorText,
-                                                                );
-                                                                throw new Error(
-                                                                    `Failed to create tag for category "${categoryName}": ${errorText}`,
-                                                                );
-                                                            }
+                                                            const createdTag = await sendEdit("POST", "/tags", {
+                                                                name: categoryName,
+                                                                tagType: "Category",
+                                                            });
+                                                            existingTag = createdTag;
+                                                            // Add to available tags and refresh
+                                                            setAvailableTags((prev) => [...prev, createdTag]);
+                                                            allTags.push(createdTag);
                                                         } else {
                                                             // Tag exists, make sure it's in availableTags
                                                             if (
@@ -4511,6 +4214,7 @@ const DataCategorySearch = ({
                                                         currentTagIds,
                                                     ).filter(
                                                         (id) =>
+                                                            openedTagIds.current.has(id) &&
                                                             !selectedTagIds.includes(
                                                                 id,
                                                             ),
@@ -4556,33 +4260,7 @@ const DataCategorySearch = ({
 
                                                     // Process removals
                                                     for (const tagId of toRemove) {
-                                                        const response =
-                                                            await fetch(
-                                                                `/api/v1/tags/remove`,
-                                                                {
-                                                                    method: "POST",
-                                                                    headers: {
-                                                                        "Content-Type":
-                                                                            "application/json",
-                                                                    },
-                                                                    body: JSON.stringify(
-                                                                        {
-                                                                            tagId: tagId,
-                                                                            DataStructureID:
-                                                                                dataStructureId,
-                                                                        },
-                                                                    ),
-                                                                },
-                                                            );
-
-                                                        if (!response.ok) {
-                                                            const errorData =
-                                                                await response.json();
-                                                            throw new Error(
-                                                                errorData.error ||
-                                                                    "Failed to remove tag",
-                                                            );
-                                                        }
+                                                        await apiRemoveTag(tagId, dataStructureId);
                                                     }
 
                                                     // Process additions
@@ -4611,12 +4289,6 @@ const DataCategorySearch = ({
                                                             );
                                                         }
 
-                                                        const requestBody = {
-                                                            tagId: tagId,
-                                                            DataStructureID:
-                                                                dataStructureId,
-                                                        };
-
                                                         // Find tag info for audit log
                                                         const tagToAssign = [
                                                             ...availableTags,
@@ -4626,60 +4298,7 @@ const DataCategorySearch = ({
                                                                 t.id === tagId,
                                                         );
 
-                                                        console.log(
-                                                            "Assigning tag:",
-                                                            requestBody,
-                                                        );
-
-                                                        const response =
-                                                            await fetch(
-                                                                `/api/v1/tags/assign`,
-                                                                {
-                                                                    method: "POST",
-                                                                    headers: {
-                                                                        "Content-Type":
-                                                                            "application/json",
-                                                                    },
-                                                                    body: JSON.stringify(
-                                                                        requestBody,
-                                                                    ),
-                                                                },
-                                                            );
-
-                                                        if (!response.ok) {
-                                                            let errorData;
-                                                            try {
-                                                                errorData =
-                                                                    await response.json();
-                                                            } catch {
-                                                                const errorText =
-                                                                    await response
-                                                                        .text()
-                                                                        .catch(
-                                                                            () =>
-                                                                                "Unknown error",
-                                                                        );
-                                                                errorData = {
-                                                                    error: `API returned ${response.status}`,
-                                                                    details:
-                                                                        errorText,
-                                                                };
-                                                            }
-                                                            console.error(
-                                                                "Failed to assign tag:",
-                                                                {
-                                                                    requestBody,
-                                                                    responseStatus:
-                                                                        response.status,
-                                                                    error: errorData,
-                                                                },
-                                                            );
-                                                            throw new Error(
-                                                                errorData.details ||
-                                                                    errorData.error ||
-                                                                    `Failed to assign tag (${response.status}). Check console for details.`,
-                                                            );
-                                                        }
+                                                        await apiAssignTag(tagId, dataStructureId);
 
                                                         // Log audit event
                                                         if (tagToAssign) {
@@ -4931,86 +4550,7 @@ const DataCategorySearch = ({
                                                         setModalError(null);
                                                         if (e.target.checked) {
                                                             // Restore data type
-                                                            const restoreDataType =
-                                                                async () => {
-                                                                    // Update local state
-                                                                    setRemovedOriginalDataTypes(
-                                                                        (
-                                                                            prev,
-                                                                        ) => {
-                                                                            const updated =
-                                                                                {
-                                                                                    ...prev,
-                                                                                };
-                                                                            delete updated[
-                                                                                modalStructure
-                                                                                    .shortName
-                                                                            ];
-                                                                            return updated;
-                                                                        },
-                                                                    );
-
-                                                                    // Delete tag from backend
-                                                                    try {
-                                                                        const tagName = `REMOVED_DATATYPE:${modalStructure.shortName}`;
-                                                                        const tagsResponse =
-                                                                            await fetch(
-                                                                                `${apiBaseUrl}/tags`,
-                                                                            );
-                                                                        if (
-                                                                            tagsResponse.ok
-                                                                        ) {
-                                                                            const allTags =
-                                                                                await tagsResponse.json();
-                                                                            const tagToDelete =
-                                                                                allTags.find(
-                                                                                    (
-                                                                                        tag,
-                                                                                    ) =>
-                                                                                        tag.name ===
-                                                                                            tagName &&
-                                                                                        tag.tagType ===
-                                                                                            "Removed Data Type",
-                                                                                );
-                                                                            if (
-                                                                                tagToDelete
-                                                                            ) {
-                                                                                // Remove tag from structure first
-                                                                                await fetch(
-                                                                                    `${apiBaseUrl}/tags/remove`,
-                                                                                    {
-                                                                                        method: "POST",
-                                                                                        headers:
-                                                                                            {
-                                                                                                "Content-Type":
-                                                                                                    "application/json",
-                                                                                            },
-                                                                                        body: JSON.stringify(
-                                                                                            {
-                                                                                                tagId: tagToDelete.id,
-                                                                                                dataStructureShortName:
-                                                                                                    modalStructure.shortName,
-                                                                                            },
-                                                                                        ),
-                                                                                    },
-                                                                                );
-                                                                                // Delete the tag
-                                                                                await fetch(
-                                                                                    `${apiBaseUrl}/tags/${tagToDelete.id}`,
-                                                                                    {
-                                                                                        method: "DELETE",
-                                                                                    },
-                                                                                );
-                                                                            }
-                                                                        }
-                                                                    } catch (err) {
-                                                                        console.error(
-                                                                            "Error restoring data type:",
-                                                                            err,
-                                                                        );
-                                                                    }
-                                                                };
-                                                            restoreDataType();
+                                                            void restoreOriginal(modalStructure.shortName, null);
                                                             setSelectedDataTypeTags(new Set()); // Enforce mutual exclusion
                                                         } else {
                                                             // Check if this is the last visible data type
@@ -5603,6 +5143,7 @@ const DataCategorySearch = ({
                                                         currentTagIds,
                                                     ).filter(
                                                         (id) =>
+                                                            openedTagIds.current.has(id) &&
                                                             !selectedDataTypeTags.has(
                                                                 id,
                                                             ),
@@ -5644,33 +5185,7 @@ const DataCategorySearch = ({
 
                                                     // Process removals
                                                     for (const tagId of toRemove) {
-                                                        const response =
-                                                            await fetch(
-                                                                `/api/v1/tags/remove`,
-                                                                {
-                                                                    method: "POST",
-                                                                    headers: {
-                                                                        "Content-Type":
-                                                                            "application/json",
-                                                                    },
-                                                                    body: JSON.stringify(
-                                                                        {
-                                                                            tagId: tagId,
-                                                                            DataStructureID:
-                                                                                dataStructureId,
-                                                                        },
-                                                                    ),
-                                                                },
-                                                            );
-
-                                                        if (!response.ok) {
-                                                            const errorData =
-                                                                await response.json();
-                                                            throw new Error(
-                                                                errorData.error ||
-                                                                    "Failed to remove tag",
-                                                            );
-                                                        }
+                                                        await apiRemoveTag(tagId, dataStructureId);
                                                     }
 
                                                     // Process additions
@@ -5699,40 +5214,7 @@ const DataCategorySearch = ({
                                                             );
                                                         }
 
-                                                        const requestBody = {
-                                                            tagId: tagId,
-                                                            DataStructureID:
-                                                                dataStructureId,
-                                                        };
-
-                                                        console.log(
-                                                            "Assigning tag:",
-                                                            requestBody,
-                                                        );
-
-                                                        const response =
-                                                            await fetch(
-                                                                `/api/v1/tags/assign`,
-                                                                {
-                                                                    method: "POST",
-                                                                    headers: {
-                                                                        "Content-Type":
-                                                                            "application/json",
-                                                                    },
-                                                                    body: JSON.stringify(
-                                                                        requestBody,
-                                                                    ),
-                                                                },
-                                                            );
-
-                                                        if (!response.ok) {
-                                                            const errorData =
-                                                                await response.json();
-                                                            throw new Error(
-                                                                errorData.error ||
-                                                                    "Failed to assign tag",
-                                                            );
-                                                        }
+                                                        await apiAssignTag(tagId, dataStructureId);
                                                     }
 
                                                     // Refresh structure tags
@@ -5782,15 +5264,7 @@ const DataCategorySearch = ({
                     className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4"
                     onClick={(e) => {
                         if (e.target === e.currentTarget) {
-                            setDeleteConfirmModal({
-                                isOpen: false,
-                                type: null,
-                                itemName: null,
-                                itemId: null,
-                                structureShortName: null,
-                                structureCount: 0,
-                                onConfirm: null,
-                            });
+                            closeDeleteConfirmModal();
                         }
                     }}
                 >
@@ -5852,15 +5326,7 @@ const DataCategorySearch = ({
                         <div className="flex justify-end gap-3">
                             <button
                                 onClick={() => {
-                                    setDeleteConfirmModal({
-                                        isOpen: false,
-                                        type: null,
-                                        itemName: null,
-                                        itemId: null,
-                                        structureShortName: null,
-                                        structureCount: 0,
-                                        onConfirm: null,
-                                    });
+                                    closeDeleteConfirmModal();
                                 }}
                                 className="px-4 py-2 bg-gray-100 text-gray-700 rounded-lg hover:bg-gray-200 transition-colors"
                             >

@@ -1,5 +1,6 @@
 /**
- * End-to-end checks for access control and limits on /api/v1/research.
+ * End-to-end checks for access control and limits on /api/v1/research,
+ * including edits to tags and titles.
  * Runs the production build against a fake Anthropic API, so it costs nothing:
  *
  *   npm run build && npm run test:research
@@ -28,6 +29,7 @@ const MANY = {
   suggestions: [...NAMES, ...NAMES].map((shortName) => ({ shortName, title: "t", relevanceReason: "r", confidence: "high" })),
   reasoning: "ok",
 };
+const edits = []; // changes that reached the fake backend
 const USAGE = { input_tokens: 100, output_tokens: 20 };
 
 const stub = http.createServer(async (req, res) => {
@@ -42,6 +44,14 @@ const stub = http.createServer(async (req, res) => {
 
   let raw = "";
   for await (const chunk of req) raw += chunk;
+  if (req.url.startsWith("/backend/v1/")) {
+    edits.push({ method: req.method, path: req.url, body: raw && JSON.parse(raw), cookie: req.headers.cookie });
+    if (raw.includes("CASE_CONFLICT")) return json(409, { error: "Tag already exists" });
+    if (raw.includes("CASE_BACKEND_401")) return json(401, { error: "nope" });
+    if (raw.includes("CASE_CRASH")) return req.socket.destroy();
+    if (req.method === "DELETE") return res.writeHead(204).end();
+    return json(200, { id: "tag-1", name: "ok" });
+  }
   const body = JSON.parse(raw);
   llm.calls++;
   llm.bodies.push(body);
@@ -82,7 +92,8 @@ const stub = http.createServer(async (req, res) => {
 // --- Helpers --------------------------------------------------------------------
 
 let stubUrl;
-let nextPort = 4310 + Math.floor(Math.random() * 500);
+// Set TEST_PORT to run parts of this file side by side (with --test-name-pattern)
+let nextPort = Number(process.env.TEST_PORT) || 4310 + Math.floor(Math.random() * 500);
 
 async function start(env = {}, dbName = `${nextPort}.db`) {
   const port = nextPort++;
@@ -94,6 +105,7 @@ async function start(env = {}, dbName = `${nextPort}.db`) {
       ANTHROPIC_API_KEY: "test-key",
       ANTHROPIC_BASE_URL: stubUrl,
       NEXT_PUBLIC_APP_URL: stubUrl,
+      BACKEND_API_URL: `${stubUrl}/backend/v1`,
       RESEARCH_ACCESS_CODE: CODE,
       RESEARCH_SESSION_SECRET: SECRET,
       RESEARCH_USAGE_DB_PATH: db,
@@ -409,10 +421,93 @@ test("suggestions are capped, and a busy provider is retried with its own reserv
   await s.stop();
 });
 
+const EDITS = [
+  ["POST", "tags", { name: "a", tagType: "Category" }],
+  ["POST", "tags/assign", { tagId: "1", DataStructureID: "2" }],
+  ["POST", "tags/remove", { tagId: "1", DataStructureID: "2" }],
+  ["PUT", "tags/tag-1", { name: "b" }],
+  ["DELETE", "tags/tag-1", undefined],
+  ["PUT", "data-structures/12/title", { title: "t" }],
+];
+
+test("edits need a session from this site, and are passed on unchanged", async () => {
+  const s = await start();
+  const cookie = await s.login();
+  edits.length = 0;
+  for (const [method, path, body] of EDITS) {
+    const res = await s.call(`edits/${path}`, { method, body });
+    assert.equal(res.status, 401, `${method} ${path}`);
+    assert.equal((await res.json()).code, "auth_required");
+    const evil = await s.call(`edits/${path}`, { method, body, cookie, headers: { origin: "https://evil.example" } });
+    assert.equal(evil.status, 403, `${method} ${path}`);
+  }
+  assert.equal(edits.length, 0, "nothing reached the backend");
+  for (const [method, path, body] of EDITS) {
+    const res = await s.call(`edits/${path}`, { method, body, cookie, headers: { origin: ORIGIN } });
+    assert.equal(res.status, 200, `${method} ${path}`);
+    assert.equal(res.headers.get("access-control-allow-origin"), null);
+    const sent = edits.at(-1);
+    assert.deepEqual([sent.method, sent.path, sent.body || undefined], [method, `/backend/v1/${path}`, body]);
+    assert.equal(sent.cookie, undefined, "the session cookie is not forwarded");
+  }
+  assert.equal(s.output().match(/"event":"shared_edit"/g).length, EDITS.length, "each edit is logged");
+  await s.stop();
+});
+
+test("only known edits are passed on, and backend errors are reported", async () => {
+  const s = await start();
+  const cookie = await s.login();
+  edits.length = 0;
+  for (const [method, path] of [
+    ["POST", "audit"],
+    ["POST", "data-structures"],
+    ["PUT", "data-structures/12"],
+    ["DELETE", "data-structures/12"],
+    ["DELETE", "tags"],
+    ["DELETE", "tags/a%2Fb"],
+    ["DELETE", "tags/..%2Fdata-structures"],
+    ["PUT", "tags/a%3Fb"],
+    ["PUT", "tags/a%0Ab"],
+  ]) {
+    assert.equal((await s.call(`edits/${path}`, { method, cookie })).status, 404, `${method} ${path}`);
+  }
+  assert.equal((await s.call("edits/tags", { raw: "[]", cookie })).status, 400);
+  assert.equal((await s.call("edits/tags", { raw: "x".repeat(9000), cookie })).status, 413);
+  assert.equal(edits.length, 0);
+
+  const conflict = await s.call("edits/tags", { body: { name: "CASE_CONFLICT" }, cookie });
+  assert.equal(conflict.status, 409);
+  assert.equal((await conflict.json()).error, "Tag already exists");
+  const refused = await s.call("edits/tags", { body: { name: "CASE_BACKEND_401" }, cookie });
+  assert.equal(refused.status, 502, "a backend 401 does not look like an expired session");
+  assert.equal((await s.call("edits/tags", { body: { name: "CASE_CRASH" }, cookie })).status, 502);
+  await s.stop();
+});
+
+test("edits are rate limited, and work with every AI route turned off", async () => {
+  const s = await start({ RESEARCH_RATE_EDITS_PER_MIN_SESSION: "2", RESEARCH_ENABLED_ROUTES: "" });
+  const cookie = await s.login();
+  const statuses = [];
+  for (let i = 0; i < 3; i++) statuses.push((await s.call("edits/tags", { body: { name: "a" }, cookie })).status);
+  assert.deepEqual(statuses, [200, 200, 429]);
+  await s.stop();
+});
+
+test("the old edit routes are gone", async () => {
+  const s = await start();
+  const cookie = await s.login();
+  for (const [method, path, body] of EDITS) {
+    const status = (await s.call(`../${path}`, { method, body, cookie })).status;
+    assert.ok([404, 405].includes(status), `${method} ${path}: ${status}`);
+  }
+  await s.stop();
+});
+
 test("missing configuration fails closed, and prompts are never logged", async () => {
   for (const name of ["RESEARCH_ACCESS_CODE", "RESEARCH_SESSION_SECRET", "RESEARCH_USAGE_DB_PATH", "APP_ORIGIN"]) {
     const s = await start({ [name]: "" });
     assert.equal((await s.call("suggest", { body: ask() })).status, 503, name);
+    assert.equal((await s.call("edits/tags", { body: { name: "a" } })).status, 503, name);
     assert.equal((await (await s.call("session", { method: "GET" })).json()).configured, false);
     await s.stop();
   }

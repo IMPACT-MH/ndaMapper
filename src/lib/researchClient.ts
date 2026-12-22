@@ -14,7 +14,7 @@ export class ResearchApiError extends Error {
   }
 }
 
-async function toApiError(res: Response): Promise<ResearchApiError> {
+export async function toApiError(res: Response): Promise<ResearchApiError> {
   let body: { error?: string; code?: ResearchErrorCode; retryAfter?: number } = {};
   try {
     body = (await res.json()) as typeof body;
