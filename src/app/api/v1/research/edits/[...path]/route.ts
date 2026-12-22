@@ -2,6 +2,7 @@ import type { NextRequest } from "next/server";
 import { clearCache } from "@/app/api/v1/data-structures/cache";
 import { makeHttpsRequest } from "@/lib/api-client";
 import { backendApiUrl, limit, requireSecrets } from "@/lib/research/config";
+import { describeEdit, finishRecord, startRecord } from "@/lib/research/editHistory";
 import { assertSameOrigin, clientIp, readJsonObject } from "@/lib/research/guard";
 import { ResearchError, researchErrorResponse, researchJson } from "@/lib/research/responses";
 import { readSession } from "@/lib/research/session";
@@ -53,7 +54,11 @@ async function handleEdit(request: NextRequest, context: RouteContext): Promise<
       console.log(
         JSON.stringify({ event: "shared_edit", time: new Date().toISOString(), sid: session.sid, ip, method, path, body, status })
       );
-    return await forward(method, path, body, log);
+    const edit = await describeEdit(method, path, body);
+    const record = edit && startRecord(session.sid, edit);
+    return await forward(method, path, body, log, (outcome, tagId) => {
+      if (record) finishRecord(record, outcome, tagId);
+    });
   } catch (err) {
     if (!(err instanceof ResearchError)) console.error("[research] edit failed:", err);
     return researchErrorResponse(err);
@@ -64,7 +69,8 @@ async function forward(
   method: string,
   path: string,
   body: Record<string, unknown> | undefined,
-  log: (status: number | string) => void
+  log: (status: number | string) => void,
+  finish: (outcome: "saved" | "refused", tagId?: string) => void
 ): Promise<Response> {
   const payload = body && JSON.stringify(body);
   let status: number;
@@ -96,12 +102,16 @@ async function forward(
     /* some replies are plain text */
   }
   if (status < 200 || status >= 300) {
+    // After a 5xx the change may or may not have been made, so its record stays unconfirmed
+    if (status < 500) finish("refused");
     const detail = (data as { error?: unknown } | null)?.error;
     const message = typeof detail === "string" ? detail.slice(0, 300) : `The IMPACT-MH backend refused the change (${status}).`;
     // 401 and 403 are kept for this app's own session check
     const passThrough = status >= 400 && status < 500 && status !== 401 && status !== 403;
     throw new ResearchError(passThrough ? status : 502, "upstream_error", message);
   }
+  const id = (data as { id?: unknown } | null)?.id;
+  finish("saved", path === "tags" && typeof id === "string" ? id : undefined);
   if (path.startsWith("data-structures/")) clearCache();
   return researchJson(data);
 }

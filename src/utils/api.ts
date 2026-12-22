@@ -1,6 +1,6 @@
 import { sendEdit } from "@/lib/editClient";
 import { ApiError } from "@/types";
-import type { CustomTag, AuditEntry, AuditAction, DataStructure } from "@/types";
+import type { CustomTag, DataStructure } from "@/types";
 
 /**
  * Centralized API utility for consistent error handling
@@ -153,61 +153,6 @@ export const assignTag = async (tagId: string, dataStructureId: string | number)
  */
 export const removeTag = async (tagId: string, dataStructureId: string | number): Promise<void> => {
   await sendEdit("POST", "/tags/remove", { tagId, DataStructureID: dataStructureId });
-};
-
-/**
- * Log an audit trail entry
- */
-export interface AuditEventData {
-  action: AuditAction;
-  tagId: string;
-  tagName: string;
-  tagType: string;
-  structureShortName?: string;
-  oldValue?: string;
-  newValue?: string;
-  userId?: string;
-  metadata?: Record<string, unknown>;
-}
-
-export const logAuditEvent = async (
-  auditData: AuditEventData,
-  apiBaseUrl = "/api/v1"
-): Promise<void> => {
-  try {
-    await apiCall("/audit", { method: "POST", body: JSON.stringify(auditData) }, apiBaseUrl);
-  } catch (err) {
-    // Don't throw — audit logging should not break the main flow
-    console.error("Failed to log audit event:", err);
-  }
-};
-
-/**
- * Fetch audit trail logs
- */
-export interface AuditFilters {
-  tagId?: string;
-  structureShortName?: string;
-  action?: string;
-  limit?: number;
-}
-
-export const fetchAuditLogs = async (
-  filters: AuditFilters = {},
-  apiBaseUrl = "/api/v1"
-): Promise<AuditEntry[]> => {
-  const params = new URLSearchParams();
-  if (filters.tagId) params.append("tagId", filters.tagId);
-  if (filters.structureShortName)
-    params.append("structureShortName", filters.structureShortName);
-  if (filters.action) params.append("action", filters.action);
-  if (filters.limit) params.append("limit", filters.limit.toString());
-
-  const queryString = params.toString();
-  const endpoint = queryString ? `/audit?${queryString}` : "/audit";
-
-  const data = await apiCall(endpoint, { method: "GET" }, apiBaseUrl);
-  return (data ?? []) as AuditEntry[];
 };
 
 /**

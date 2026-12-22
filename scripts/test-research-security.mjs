@@ -8,7 +8,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHmac } from "node:crypto";
-import { mkdtempSync, rmSync, statSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -34,6 +34,10 @@ const pick = (id, fit = "exact") => ({ id, structure: "invented01", fit, reason:
 const matches = [pick(9999), pick(-1), pick("1"), pick(1, "great"), pick(1), pick(1)];
 const PICKS = { matches, version: "none", rows: [{ row: 7, matches }, { row: 99, matches }] };
 const edits = []; // changes that reached the fake backend
+const BACKEND_TAGS = {
+  "tag-1": { tag: { name: "Mood", tagType: "Category" }, dataStructures: [{ shortName: "phq01" }] },
+  "tag-2": { tag: { name: "REMOVED_CATEGORY:phq01:Old: name", tagType: "Removed Category" }, dataStructures: null },
+};
 const USAGE = { input_tokens: 100, output_tokens: 20 };
 
 const stub = http.createServer(async (req, res) => {
@@ -51,6 +55,16 @@ const stub = http.createServer(async (req, res) => {
 
   let raw = "";
   for await (const chunk of req) raw += chunk;
+  if (req.method === "GET" && req.url === "/backend/v1/data-structures") {
+    return json(200, { dataStructures: {
+      phq01: { shortName: "phq01", title: "Old title", id: 12, dataStructureId: "uuid-12" },
+      gad01: { shortName: "gad01", title: "Anxiety", id: 13, dataStructureId: "uuid-13" },
+    } });
+  }
+  if (req.method === "GET" && req.url.startsWith("/backend/v1/tags/")) {
+    const found = BACKEND_TAGS[req.url.split("/")[4]];
+    return found ? json(200, found) : json(404, { error: "not found" });
+  }
   if (req.url.startsWith("/backend/v1/")) {
     edits.push({ method: req.method, path: req.url, body: raw && JSON.parse(raw), cookie: req.headers.cookie });
     if (raw.includes("CASE_CONFLICT")) return json(409, { error: "Tag already exists" });
@@ -533,6 +547,62 @@ test("only known edits are passed on, and backend errors are reported", async ()
   const refused = await s.call("edits/tags", { body: { name: "CASE_BACKEND_401" }, cookie });
   assert.equal(refused.status, 502, "a backend 401 does not look like an expired session");
   assert.equal((await s.call("edits/tags", { body: { name: "CASE_CRASH" }, cookie })).status, 502);
+  await s.stop();
+});
+
+test("the edit history keeps old values and survives a restart", async () => {
+  mkdirSync(path.join(dir, "history"));
+  let s = await start({ RESEARCH_ACCESS_CODE: CODE.slice(0, 14) }, "history/usage.db");
+  const signIn = async () =>
+    (await s.call("session", { body: { code: CODE.slice(0, 14) } })).headers.get("set-cookie").split(";")[0];
+  let cookie = await signIn();
+  const history = async (query = "") => {
+    const res = await s.call(`edit-history${query}`, { method: "GET", cookie });
+    assert.equal(res.status, 200);
+    return res.json();
+  };
+  assert.equal((await s.call("edit-history", { method: "GET" })).status, 401);
+  assert.equal((await s.call("edit-history?structure=a'b", { method: "GET", cookie })).status, 400);
+  assert.deepEqual(await history(), { startedAt: null, hasMore: false, entries: [] });
+
+  for (const [method, path, body] of [
+    ["POST", "tags", { name: "Sleep", tagType: "Data Type" }],
+    ["PUT", "tags/tag-1", { name: "Affect" }],
+    ["POST", "tags/assign", { tagId: "tag-1", DataStructureID: "uuid-13" }],
+    ["POST", "tags/assign", { tagId: "tag-1", DataStructureID: "uuid-12" }], // already there: not recorded
+    ["POST", "tags/remove", { tagId: "tag-1", DataStructureID: "uuid-12" }],
+    ["POST", "tags", { name: "REMOVED_CATEGORY:phq01:Clinical", tagType: "Removed Category" }],
+    ["DELETE", "tags/tag-2", undefined],
+    ["PUT", "data-structures/uuid-12/title", { title: "New title" }],
+    ["DELETE", "tags/tag-1", undefined],
+    ["DELETE", "tags/tag-unknown", undefined], // the old name cannot be read, but the edit still works
+  ]) {
+    assert.equal((await s.call(`edits/${path}`, { method, body, cookie })).status, 200, `${method} ${path}`);
+  }
+  await s.call("edits/tags", { body: { name: "CASE_CONFLICT" }, cookie });
+  await s.call("edits/tags", { body: { name: "CASE_CRASH" }, cookie });
+
+  await s.stop();
+  s = await start({ RESEARCH_ACCESS_CODE: CODE.slice(0, 14) }, "history/usage.db");
+  cookie = await signIn();
+  const brief = (page) => page.entries.map((e) => [e.action, e.tagName, e.structure, e.oldValue, e.newValue, e.confirmed]);
+  const all = await history();
+  assert.deepEqual(brief(all), [
+    ["create", "CASE_CRASH", null, null, "CASE_CRASH", false],
+    ["delete", null, null, null, null, true],
+    ["delete", "Mood", null, "Mood", null, true],
+    ["title", null, "phq01", "Old title", "New title", true],
+    ["restore", "Old: name", "phq01", null, null, true],
+    ["hide", "Clinical", "phq01", null, null, true],
+    ["remove", "Mood", "phq01", null, null, true],
+    ["assign", "Mood", "gad01", null, null, true],
+    ["rename", "Mood", null, "Mood", "Affect", true],
+    ["create", "Sleep", null, null, "Sleep", true],
+  ]);
+  assert.deepEqual(all.entries[2].linked, ["phq01"]);
+  assert.deepEqual((await history("?structure=phq01&tagType=Category")).entries.map((e) => e.action), ["delete", "title", "restore", "hide", "remove", "rename"]);
+  assert.deepEqual((await history("?tagType=Data%20Type&action=create")).entries.map((e) => e.tagName), ["Sleep"]);
+  assert.equal((await history(`?before=${all.entries[8].id}`)).entries.length, 1);
   await s.stop();
 });
 

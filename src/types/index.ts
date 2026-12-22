@@ -57,21 +57,29 @@ export interface DatabaseDataStructuresResponse {
 // Audit
 // ---------------------------------------------------------------------------
 
-export type AuditAction = "create" | "update" | "delete" | "assign" | "remove";
+export type EditAction = "create" | "rename" | "delete" | "assign" | "remove" | "hide" | "restore" | "title";
 
-export interface AuditEntry {
-  id?: string;
-  action: AuditAction;
-  tagId: string;
-  tagName: string;
-  tagType: string;
-  structureShortName?: string;
-  oldValue?: string;
-  newValue?: string;
-  userId?: string;
-  metadata?: Record<string, unknown>;
-  timestamp?: string;
-  createdAt?: string;
+/** One recorded change to a tag or structure title. */
+export interface EditHistoryEntry {
+  id: number;
+  time: string;
+  /** Start of the session id: tells sessions apart, but does not name anyone. */
+  session: string;
+  action: EditAction;
+  tagName: string | null;
+  tagType: string | null;
+  structure: string | null;
+  linked: string[];
+  oldValue: string | null;
+  newValue: string | null;
+  confirmed: boolean;
+}
+
+export interface EditHistoryPage {
+  /** When the first change was recorded, or null if there are none. */
+  startedAt: string | null;
+  hasMore: boolean;
+  entries: EditHistoryEntry[];
 }
 
 // ---------------------------------------------------------------------------

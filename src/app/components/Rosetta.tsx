@@ -162,6 +162,12 @@ function ndaConfidence(result: RosettaResult): { label: string; color: string } 
 
 const MAX_STRUCTURES_ON_CARD = 6;
 
+/** Quotes a cell. Text that a spreadsheet would run as a formula gets a leading apostrophe. */
+const csvCell = (value: string) => {
+    const isFormula = /^[=+\-@\t\r]/.test(value) && !/^[+-]?[\d.]+$/.test(value);
+    return `"${isFormula ? "'" : ""}${value.replace(/"/g, '""')}"`;
+};
+
 const groupKeyOf = (batch: CsvBatch) => `${batch.label}|${batch.structures.join(",")}`;
 
 const isGoodFit = (result: RosettaResult | undefined): result is RosettaResult =>
@@ -743,8 +749,7 @@ export default function Rosetta({
                     sel.matchReason,
                 ];
             });
-            const escape = (v: string) => `"${v.replace(/"/g, '""')}"`;
-            downloadFile("rosetta-rdoc-mapping.csv", [header, ...rows].map((r) => r.map(escape).join(",")).join("\n"), "text/csv");
+            downloadFile("rosetta-rdoc-mapping.csv", [header, ...rows].map((r) => r.map(csvCell).join(",")).join("\n"), "text/csv");
             return;
         }
         if (sourceMode === "omap") {
@@ -763,8 +768,7 @@ export default function Rosetta({
                     confidenceLabel(sel.score, sel.matchedBy, sel.descriptionOverlap).label,
                 ];
             });
-            const escape = (v: string) => `"${v.replace(/"/g, '""')}"`;
-            downloadFile("rosetta-omap-mapping.csv", [header, ...rows].map((r) => r.map(escape).join(",")).join("\n"), "text/csv");
+            downloadFile("rosetta-omap-mapping.csv", [header, ...rows].map((r) => r.map(csvCell).join(",")).join("\n"), "text/csv");
             return;
         }
         const header = ["input_description", "element_name", "data_structures", "nda_description", "confidence", "best_structure", "variable_name", "reason"];
@@ -782,8 +786,7 @@ export default function Rosetta({
                 sel.reason ?? "",
             ];
         });
-        const escape = (v: string) => `"${v.replace(/"/g, '""')}"`;
-        downloadFile("rosetta-mapping.csv", [header, ...rows].map((r) => r.map(escape).join(",")).join("\n"), "text/csv");
+        downloadFile("rosetta-mapping.csv", [header, ...rows].map((r) => r.map(csvCell).join(",")).join("\n"), "text/csv");
     };
 
     const exportJSON = () => {

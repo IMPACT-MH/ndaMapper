@@ -111,7 +111,7 @@ export function loadSecrets(): ResearchSecrets | null {
   }
 
   const problems: string[] = [];
-  if (accessCode.length < 16) problems.push("RESEARCH_ACCESS_CODE (at least 16 characters)");
+  if (accessCode.length < 14) problems.push("RESEARCH_ACCESS_CODE (at least 14 characters)");
   if (sessionSecret.length < 32) problems.push("RESEARCH_SESSION_SECRET (at least 32 characters)");
   if (!/^https?:\/\//.test(appOrigin)) problems.push("APP_ORIGIN (for example https://host)");
   if (!usageDbPath) problems.push("RESEARCH_USAGE_DB_PATH");

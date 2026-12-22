@@ -24,8 +24,6 @@ import {
     assignTag as apiAssignTag,
     removeTag as apiRemoveTag,
     fetchTagDataStructures,
-    logAuditEvent,
-    fetchAuditLogs,
     updateStructureTitle,
 } from "@/utils/api";
 import { EditCancelledError, ensureEditAccess, sendEdit } from "@/lib/editClient";
@@ -1555,18 +1553,6 @@ const DataCategorySearch = ({
                 nameToUse, // Keep original with spaces
                 "Category");
 
-            // Log audit event
-            await logAuditEvent(
-                {
-                    action: "create",
-                    tagId: newTag.id,
-                    tagName: newTag.name,
-                    tagType: "Category",
-                    newValue: newTag.name,
-                },
-                apiBaseUrl,
-            );
-
             setAvailableTags((prev) => [...prev, newTag]);
             setSelectedSocialTags((prev) => new Set([...prev, newTag.id]));
 
@@ -1633,18 +1619,6 @@ const DataCategorySearch = ({
             const newTag = await apiCreateTag(
                 nameToUse, // Keep original with spaces
                 "Data Type");
-
-            // Log audit event
-            await logAuditEvent(
-                {
-                    action: "create",
-                    tagId: newTag.id,
-                    tagName: newTag.name,
-                    tagType: "Data Type",
-                    newValue: newTag.name,
-                },
-                apiBaseUrl,
-            );
 
             // Update available tags
             setAvailableDataTypeTags((prev) => [...prev, newTag]);
@@ -1717,19 +1691,6 @@ const DataCategorySearch = ({
 
             const updatedTag = await apiUpdateTag(tagId, newName);
             const updatedName = updatedTag.name;
-
-            // Log audit event
-            await logAuditEvent(
-                {
-                    action: "update",
-                    tagId: tagId,
-                    tagName: updatedName,
-                    tagType: isDataType ? "Data Type" : "Category",
-                    oldValue: oldName,
-                    newValue: updatedName,
-                },
-                apiBaseUrl,
-            );
 
             if (isDataType) {
                 setAvailableDataTypeTags((prev) =>
@@ -1844,31 +1805,7 @@ const DataCategorySearch = ({
             onConfirm: async () => {
                 closeDeleteConfirmModal(); // errors are shown in the window behind it
                 try {
-                    // Find the tag to determine its type and name before removing
-                    const categoryTag = availableTags.find(
-                        (t) => t.id === tagId,
-                    );
-                    const dataTypeTag = availableDataTypeTags.find(
-                        (t) => t.id === tagId,
-                    );
-                    const tagToDelete = categoryTag || dataTypeTag;
-                    const isDataType = !!dataTypeTag;
-                    const tagNameToLog = tagToDelete?.name || "unknown";
-                    const tagTypeToLog = isDataType ? "Data Type" : "Category";
-
                     await apiDeleteTag(tagId);
-
-                    // Log audit event
-                    await logAuditEvent(
-                        {
-                            action: "delete",
-                            tagId: tagId,
-                            tagName: tagNameToLog,
-                            tagType: tagTypeToLog,
-                            oldValue: tagNameToLog,
-                        },
-                        apiBaseUrl,
-                    );
 
                     // Remove from available tags lists
                     setAvailableTags((prev) =>
@@ -1877,13 +1814,6 @@ const DataCategorySearch = ({
                     setAvailableDataTypeTags((prev) =>
                         prev.filter((t) => t.id !== tagId),
                     );
-
-                    // Remove from filter sets
-                    if (tagToDelete) {
-                        // Note: Do NOT remove from availableCategories or availableDataTypes
-                        // These should only contain NDA categories/data types from the API
-                        // Custom tags are tracked separately in availableTags and availableDataTypeTags
-                    }
 
                     // Remove from selected tags Sets
                     setSelectedSocialTags((prev) => {
@@ -4289,34 +4219,7 @@ const DataCategorySearch = ({
                                                             );
                                                         }
 
-                                                        // Find tag info for audit log
-                                                        const tagToAssign = [
-                                                            ...availableTags,
-                                                            ...availableDataTypeTags,
-                                                        ].find(
-                                                            (t) =>
-                                                                t.id === tagId,
-                                                        );
-
                                                         await apiAssignTag(tagId, dataStructureId);
-
-                                                        // Log audit event
-                                                        if (tagToAssign) {
-                                                            await logAuditEvent(
-                                                                {
-                                                                    action: "assign",
-                                                                    tagId: tagId,
-                                                                    tagName:
-                                                                        tagToAssign.name,
-                                                                    tagType:
-                                                                        tagToAssign.tagType ||
-                                                                        "Category",
-                                                                    structureShortName:
-                                                                        modalStructure.shortName,
-                                                                },
-                                                                apiBaseUrl,
-                                                            );
-                                                        }
                                                     }
 
                                                     // Update local state - include both custom tags and NDA category tags

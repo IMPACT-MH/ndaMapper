@@ -150,6 +150,7 @@ The Research Assistant and Rosetta routes call a paid LLM, so they are locked do
 - **`src/lib/research/session.ts`** and **`research/session/route.ts`** - A shared access code is exchanged for a signed cookie
 - **`src/lib/researchClient.ts`**, **`src/hooks/useResearchSession.ts`** - Browser side; use `researchFetch` for these routes
 - **`research/edits/[...path]/route.ts`** - The only way to change tags (categories, data types) or structure titles. Uses the same session, checks a fixed list of allowed edits, logs each one and forwards it to `BACKEND_API_URL`. Production nginx refuses these edits on the public `/api/v1/tags` and `/api/v1/data-structures/*/title` paths, because those go straight to the unprotected backend
+- **`src/lib/research/editHistory.ts`**, **`research/edit-history/route.ts`** - Permanent record of every edit with its old value, in `edit-history.db` next to the usage database. An edit is recorded before it is sent and confirmed afterwards; the Audit Trail tab (`AuditTrail.tsx`) reads it
 - **`src/lib/editClient.ts`** - Browser side of editing: call `ensureEditAccess()` before showing edit controls, and send changes with `sendEdit` (or the helpers in `src/utils/api.ts`). Never `fetch` an edit directly
 - `pubmed` and `nda-structures` are public on purpose: dictionary pages load them without a session, and they never call the LLM
 - `analyze`, `harmonize` and `mock` are off by default (`RESEARCH_ENABLED_ROUTES`)
