@@ -92,7 +92,7 @@ const stub = http.createServer(async (req, res) => {
   }
   const content = body.tools
     ? [{ type: "tool_use", id: "t", name: body.tools[0].name, input: raw.includes("CASE_MANY") ? MANY : { suggestions: [], reasoning: "ok" } }]
-    : [{ type: "text", text: raw.includes("zzzpick") ? JSON.stringify(PICKS) : "{}" }];
+    : [{ type: "text", text: raw.includes("CASE_NOT_JSON") ? "{" : raw.includes("zzzpick") ? JSON.stringify(PICKS) : "{}" }];
   done(() => json(200, { id: "m", type: "message", role: "assistant", model: body.model, content, stop_reason: "end_turn", stop_sequence: null, usage: USAGE }));
 });
 
@@ -326,6 +326,17 @@ test("rosetta only returns elements and structures that exist", async () => {
   const { batches } = await plan.json();
   assert.deepEqual(batches.map((b) => b.rows.length), [10, 10, 3]);
   assert.deepEqual(batches.flatMap((b) => b.rows.map((r) => r.row)), Array.from({ length: 23 }, (_, i) => i));
+
+  // An unreadable plan is an error, not a plan without groups
+  const unread = await s.call("rosetta/plan", { body: { rows: [{ description: "CASE_NOT_JSON" }] }, cookie });
+  assert.equal(unread.status, 503);
+
+  // A structure the user typed must exist; a guessed one need not
+  const calls = llm.calls;
+  const missing = { structures: ["zzz_missing01"], rows: [{ row: 7, description: "zzzpick" }] };
+  assert.equal((await s.call("rosetta/match", { body: { ...missing, structureRequired: true }, cookie })).status, 400);
+  assert.equal(llm.calls, calls);
+  assert.equal((await s.call("rosetta/match", { body: missing, cookie })).status, 200);
   await s.stop();
 });
 

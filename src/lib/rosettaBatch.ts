@@ -1,6 +1,7 @@
 import "server-only";
 import { getElementIndex, type ElementIndex } from "./elementIndex";
 import type { LlmContext } from "./research/llm";
+import { ResearchError } from "./research/responses";
 import {
   askForJson,
   CHOOSING_RULES,
@@ -137,7 +138,9 @@ ${structureList(index)}`,
     maxTokens: Math.min(8192, 600 + rows.length * 75),
     deadlineMs: PLAN_DEADLINE_MS,
   });
-  return { batches: toBatches(answer?.groups, rows, index) };
+  // Carrying on without groups would look like success but give much worse matches
+  if (!answer) throw new ResearchError(503, "upstream_error", "Could not read the whole file. Please try again.");
+  return { batches: toBatches(answer.groups, rows, index) };
 }
 
 /** Matches one batch of related rows together. */

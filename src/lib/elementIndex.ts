@@ -10,6 +10,7 @@ const NDA_SEARCH_URL = `${NDA_API}/search/nda/dataelement/full?size=50&highlight
 const REFRESH_MS = 24 * 60 * 60 * 1000;
 const RETRY_MS = 5 * 60 * 1000;
 const MAX_CACHED = 5000;
+const BUILD_LOOKUPS_MS = 20_000; // requests wait for the first build, so it must not drag on
 
 export interface DictionaryElement {
   name: string;
@@ -92,6 +93,20 @@ const STOPWORDS = new Set(
     "will would can could should may please").split(" ")
 );
 
+/** Reduces a word so that nightmare/nightmares and smoke/smoking/smoked are the same token. */
+function stem(word: string): string {
+  if (word.length < 4) return word;
+  let w = word;
+  if (/[a-z]{2}ies$/.test(w)) w = `${w.slice(0, -3)}y`;
+  else if (/(s|x|z|ch|sh)es$/.test(w)) w = w.slice(0, -2);
+  else if (/[^s]s$/.test(w)) w = w.slice(0, -1);
+  if (w.length >= 5) {
+    const root = w.replace(/(ingly|edly|ity|ing|ed|ly)$/, "");
+    if (root.length >= 3) w = root.replace(/([^aeiou])\1$/, "$1");
+  }
+  return w.length >= 4 ? w.replace(/e$/, "") : w;
+}
+
 export function tokenize(text: string): string[] {
   return text
     .toLowerCase()
@@ -99,11 +114,7 @@ export function tokenize(text: string): string[] {
     .replace(/([a-z])(?=\d)|(\d)(?=[a-z])/g, "$1$2 ")
     .split(/[^a-z0-9]+/)
     .filter((w) => w && !STOPWORDS.has(w))
-    .map((w) => {
-      if (w.length < 5) return w.length === 4 && w.endsWith("s") && !w.endsWith("ss") ? w.slice(0, -1) : w;
-      const stem = w.replace(/(ingly|edly|ity|ing|ed|es|s|ly)$/, "");
-      return stem.length >= 3 ? stem.replace(/(.)\1$/, "$1") : w;
-    });
+    .map(stem);
 }
 
 /** Ranks documents against a query. Documents are the elements' names, descriptions and value notes. */
@@ -150,7 +161,23 @@ export function buildSearch(elements: DictionaryElement[]): (text: string, count
 
 // --- IMPACT-MH index ---------------------------------------------------------------
 
-async function buildIndex(): Promise<ElementIndex | null> {
+/** A structure's elements from NDA: empty if NDA does not have it, null if NDA could not be asked. */
+async function lookUpElements(shortName: string, deadline: AbortSignal): Promise<RawElement[] | null> {
+  if (deadline.aborted) return null;
+  try {
+    const res = await fetch(`${NDA_API}/datadictionary/datastructure/${encodeURIComponent(shortName)}`, {
+      cache: "no-store",
+      signal: AbortSignal.any([deadline, AbortSignal.timeout(10_000)]),
+    });
+    if (res.ok) return ((await res.json()) as RawStructure | null)?.dataElements ?? [];
+    return res.status >= 500 || res.status === 429 || res.status === 408 ? null : [];
+  } catch {
+    return null;
+  }
+}
+
+/** previous fills in for structures that cannot be fetched this time. */
+async function buildIndex(previous: ElementIndex | null): Promise<{ index: ElementIndex; missed: number } | null> {
   const baseUrl = process.env.NEXT_PUBLIC_APP_URL ?? `http://localhost:${process.env.PORT ?? 3000}`;
   const data = await getJson<{ dataStructures?: Record<string, RawStructure> }>(
     `${baseUrl}/api/v1/data-structures`,
@@ -161,16 +188,15 @@ async function buildIndex(): Promise<ElementIndex | null> {
   if (listed.length === 0) return null;
 
   // About half the structures arrive without their elements; NDA has those
-  const elementLists = await mapLimit(listed, 6, async (s) =>
-    s.dataElements?.length
-      ? s.dataElements
-      : ((
-          await getJson<RawStructure>(
-            `${NDA_API}/datadictionary/datastructure/${encodeURIComponent(s.shortName!)}`,
-            10_000
-          )
-        )?.dataElements ?? [])
-  );
+  const deadline = AbortSignal.timeout(BUILD_LOOKUPS_MS);
+  let missed = 0;
+  const elementLists = await mapLimit(listed, 6, async (s): Promise<RawElement[]> => {
+    if (s.dataElements?.length) return s.dataElements;
+    const found = await lookUpElements(s.shortName!, deadline);
+    if (found) return found;
+    missed++;
+    return previous?.structures.get(s.shortName!.toLowerCase())?.elements ?? [];
+  });
 
   const elements = new Map<string, DictionaryElement>();
   const structures = new Map<string, DictionaryStructure>();
@@ -187,7 +213,7 @@ async function buildIndex(): Promise<ElementIndex | null> {
     if (structure.elements.length > 0) structures.set(structure.shortName.toLowerCase(), structure);
   });
   if (elements.size === 0) return null;
-  return { elements, structures, search: buildSearch([...elements.values()]) };
+  return { index: { elements, structures, search: buildSearch([...elements.values()]) }, missed };
 }
 
 let current: ElementIndex | null = null;
@@ -197,14 +223,15 @@ let loading: Promise<void> | null = null;
 /** The index, or null if IMPACT-MH is unreachable. An old copy is served while it refreshes. */
 export async function getElementIndex(): Promise<ElementIndex | null> {
   if (Date.now() >= nextLoad && !loading) {
-    loading = buildIndex()
+    loading = buildIndex(current)
       .catch((err: unknown) => {
         console.warn("[elementIndex] build failed:", err instanceof Error ? err.message : String(err));
         return null;
       })
       .then((built) => {
-        if (built) current = built;
-        nextLoad = Date.now() + (built ? REFRESH_MS : RETRY_MS);
+        if (built) current = built.index;
+        if (built?.missed) console.warn(`[elementIndex] ${built.missed} structures could not be fetched from NDA; retrying soon`);
+        nextLoad = Date.now() + (built && built.missed === 0 ? REFRESH_MS : RETRY_MS);
         loading = null;
       });
   }

@@ -26,6 +26,7 @@ const MAX_RATE_LIMIT_WAITS = 5;
 const MAX_CSV_ROWS = 100;
 const PARALLEL_BATCHES = 2; // the server allows two AI requests at a time per person
 const PLAN_TEXT_CHARS = 40_000; // keeps the overview request under the size limit
+const PLAN_MAX_BYTES = 60_000; // the server accepts 64 KB
 
 // These would fail every remaining row, so the batch stops instead
 const BATCH_STOP_CODES = new Set<string>([
@@ -840,21 +841,32 @@ export default function Rosetta({
     };
 
     const planRows = async (rows: number[], signal?: AbortSignal): Promise<CsvBatch[]> => {
-        const maxChars = Math.min(maxDescriptionChars, Math.floor(PLAN_TEXT_CHARS / rows.length));
-        const body = {
+        const build = (maxChars: number) => ({
             rows: rows.map((i) => ({
                 row: i,
                 description: csvRows[i].slice(0, maxChars),
                 name: csvDetails[i]?.name?.slice(0, 100),
                 values: csvDetails[i]?.values?.slice(0, 80),
             })),
-        };
+        });
+        let maxChars = Math.min(maxDescriptionChars, Math.floor(PLAN_TEXT_CHARS / rows.length));
+        let body = build(maxChars);
+        // The server limits bytes, and most non-English letters take two or three
+        while (maxChars > 20 && new TextEncoder().encode(JSON.stringify(body)).length > PLAN_MAX_BYTES) {
+            maxChars = Math.floor(maxChars * 0.8);
+            body = build(maxChars);
+        }
         const res = await researchFetch("rosetta/plan", body, signal);
         return ((await res.json()) as { batches: CsvBatch[] }).batches;
     };
 
-    const matchRows = async (batch: CsvBatch, signal?: AbortSignal): Promise<Record<number, RowState>> => {
+    const matchRows = async (
+        batch: CsvBatch,
+        signal?: AbortSignal,
+        structureRequired = false,
+    ): Promise<Record<number, RowState>> => {
         const body = {
+            structureRequired,
             label: batch.label,
             structures: batch.structures,
             rows: batch.rows.map(({ row, meaning }) => ({
@@ -873,11 +885,14 @@ export default function Rosetta({
     /** Matches a whole group again, using the structure the user chose. */
     const rematchGroup = async (key: string, structure: string) => {
         if (batchProcessing || session.locked) return;
-        const { signal } = rowAbortRef.current;
         const isMember = (b: CsvBatch) => groupKeyOf(b) === key;
         const members = csvBatches.filter(isMember).map((b) => ({ ...b, structures: [structure] }));
         const rows = members.flatMap((b) => b.rows.map((r) => r.row));
         const before = ndaBatchState;
+        if (rows.some((i) => before[i]?.status === "loading")) return;
+        const abort = new AbortController();
+        const { signal } = abort;
+        batchAbortRef.current = abort;
         setBatchMessage(null);
         setNdaBatchState((prev) => ({ ...prev, ...Object.fromEntries(rows.map((i) => [i, { status: "loading" as const }])) }));
         const restore = (indexes: number[]) =>
@@ -893,18 +908,24 @@ export default function Rosetta({
         const done = new Set<number>();
         try {
             for (const batch of members) {
-                const result = await matchRows(batch, signal);
-                if (signal.aborted) return;
+                const result = await matchRows(batch, signal, true);
+                if (signal.aborted) break;
                 setNdaBatchState((prev) => ({ ...prev, ...result }));
                 setSelections((prev) => Object.fromEntries(Object.entries(prev).filter(([i]) => !(i in result))));
                 batch.rows.forEach((r) => done.add(r.row));
+                setCsvBatches((prev) =>
+                    prev.map((b) => (b.rows[0]?.row === batch.rows[0].row ? { ...b, structures: [structure] } : b)),
+                );
             }
-            setCsvBatches((prev) => prev.map((b) => (isMember(b) ? { ...b, structures: [structure] } : b)));
         } catch (err) {
-            if (signal.aborted) return;
-            restore(rows.filter((i) => !done.has(i)));
-            setBatchMessage(describeError(err));
+            if (!signal.aborted) setBatchMessage(describeError(err));
         } finally {
+            // After Clear or a new upload the rows are no longer ours to restore
+            if (batchAbortRef.current === abort) {
+                batchAbortRef.current = null;
+                restore(rows.filter((i) => !done.has(i)));
+                if (signal.aborted) setBatchMessage("Cancelled. Rows that were not matched again kept their results.");
+            }
             setBatchProcessing(false);
         }
     };
@@ -983,7 +1004,7 @@ export default function Rosetta({
                         const waitMs = (err as ResearchApiError).retryAfterMs ?? 15_000;
                         setBatchMessage(`Paused for the rate limit. Resuming in about ${Math.ceil(waitMs / 1000)} seconds…`);
                         await abortableDelay(waitMs, abort.signal);
-                        if (!abort.signal.aborted) setBatchMessage(null);
+                        if (!abort.signal.aborted && !stopped) setBatchMessage(null);
                         continue;
                     }
                     if (BATCH_STOP_CODES.has(code)) {
@@ -1005,7 +1026,10 @@ export default function Rosetta({
             let batches = canContinue ? csvBatches : [];
             if (batches.length === 0) {
                 setBatchMessage("Reading the whole file to see which rows belong together…");
-                const plan = await attempt(() => planRows(rowsToRun, abort.signal), failRows(rowsToRun));
+                const plan = await attempt(() => planRows(rowsToRun, abort.signal), (error) => {
+                    failRows(rowsToRun)(error);
+                    setBatchMessage(error);
+                });
                 if (!plan) return;
                 setBatchMessage(null);
                 batches = plan;
@@ -1583,6 +1607,11 @@ export default function Rosetta({
                                                 .filter((b) => groupKeyOf(b) === key)
                                                 .reduce((total, b) => total + b.rows.length, 0);
                                             const draft = (structureDrafts[key] ?? "").trim();
+                                            const groupBusy = csvBatches.some(
+                                                (b) =>
+                                                    groupKeyOf(b) === key &&
+                                                    b.rows.some((r) => ndaBatchState[r.row]?.status === "loading"),
+                                            );
                                             nodes.push(
                                                 <form
                                                     key={`group-${key}-${i}`}
@@ -1617,7 +1646,7 @@ export default function Rosetta({
                                                         />
                                                         <button
                                                             type="submit"
-                                                            disabled={batchProcessing || session.locked || !/^\w{1,64}$/.test(draft)}
+                                                            disabled={batchProcessing || groupBusy || session.locked || !/^\w{1,64}$/.test(draft)}
                                                             className="text-xs px-2 py-1 border border-gray-300 rounded bg-white hover:bg-gray-50 disabled:opacity-40"
                                                         >
                                                             Match again

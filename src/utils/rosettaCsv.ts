@@ -9,7 +9,7 @@ export interface RosettaCsvRow {
 }
 
 /** Splits CSV text into cells. Unlike parseCSV, quoted cells may contain line breaks. */
-function readCells(text: string): string[][] {
+function readCells(text: string, separator = ","): string[][] {
   const rows: string[][] = [];
   let row: string[] = [];
   let cell = "";
@@ -34,7 +34,7 @@ function readCells(text: string): string[][] {
     } else if (char === '"' && cell.trim() === "") {
       cell = "";
       quoted = true;
-    } else if (char === ",") endCell();
+    } else if (char === separator) endCell();
     else if (char === "\n") endRow();
     else if (char !== "\r") cell += char;
   }
@@ -42,9 +42,24 @@ function readCells(text: string): string[][] {
   return rows;
 }
 
-const DESCRIPTION = /^(variable |element |item |field )?(description|label|question|question text)$/;
+const DESCRIPTION = /^(variable |element |item |field )?(description|label|question|question text|text|definition|meaning|prompt)$/;
 const NAME = /^(name|variable|column|item|element|field|(variable|column|item|element|field) name|variable \/ field name)$/;
 const VALUES = /^(values|value range|allowed values|permissible values|(answer |response )?(options|choices)|coding|choices, calculations.*)$/;
+
+function readHeader(cells: string[]) {
+  // "ElementName" (NDA's own exports) and "element_name" both become "element name"
+  const header = cells.map((h) =>
+    h.replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase().replace(/_/g, " ").replace(/\s+/g, " ").trim()
+  );
+  const find = (pattern: RegExp) => header.findIndex((h) => pattern.test(h));
+  const [description, name, values] = [find(DESCRIPTION), find(NAME), find(VALUES)];
+  // A lone "name" or "item" could be data, but "element name" is a heading
+  const recognised = description >= 0 || (name >= 0 && (header.length > 1 || / name$/.test(header[name])));
+  return { description, name, values, recognised };
+}
+
+// Only real tags: "<18" and "> 30" are answer choices
+const HTML_TAG = /<(?:\/?[a-z][a-z0-9]*(?:\s[^<>]*)?\/?|!--[\s\S]*?--)>/gi;
 
 /**
  * Uses the header row to find the description, name and values columns (a REDCap
@@ -52,13 +67,19 @@ const VALUES = /^(values|value range|allowed values|permissible values|(answer |
  * is the description.
  */
 export function readRosettaCsv(text: string): RosettaCsvRow[] {
-  const rows = readCells(text.replace(/^\uFEFF/, ""));
+  const source = text.replace(/^\uFEFF/, "");
+  let rows = readCells(source);
   if (rows.length === 0) return [];
-  const header = rows[0].map((h) => h.toLowerCase().replace(/_/g, " ").replace(/\s+/g, " ").trim());
-  const find = (pattern: RegExp) => header.findIndex((h) => pattern.test(h));
-  const [description, name, values] = [find(DESCRIPTION), find(NAME), find(VALUES)];
-  const hasHeader = description >= 0 || (name >= 0 && header.length > 1);
-  const clean = (value: string | undefined) => (value ?? "").replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
+  let header = readHeader(rows[0]);
+  // Excel saves semicolons in many European locales
+  for (const separator of [";", "\t"]) {
+    if (header.recognised) break;
+    const split = readCells(source, separator);
+    const other = readHeader(split[0]);
+    if (split[0].length > 1 && other.recognised) [rows, header] = [split, other];
+  }
+  const { description, name, values, recognised: hasHeader } = header;
+  const clean = (value: string | undefined) => (value ?? "").replace(HTML_TAG, " ").replace(/\s+/g, " ").trim();
 
   return (hasHeader ? rows.slice(1) : rows)
     .map((row) => {
