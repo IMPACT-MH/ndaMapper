@@ -1,5 +1,6 @@
 import "server-only";
 import { limit } from "./config";
+import type { CsvRow } from "../rosettaBatch";
 import type { JsonObject } from "./guard";
 import { ResearchError } from "./responses";
 
@@ -92,4 +93,26 @@ export function conversationHistory(value: unknown): HistoryMessage[] {
   }
   while (kept.length > 0 && kept[0].role !== "user") kept.shift();
   return kept;
+}
+
+/** Rows of a Rosetta CSV. Without a row number, the position in the list is used. */
+export function csvRows(value: unknown, maxRows: number): CsvRow[] {
+  const maxChars = limit("RESEARCH_MAX_DESCRIPTION_CHARS");
+  const seen = new Set<number>();
+  const rows = objectList(value, "rows", maxRows).map((item, i): CsvRow => {
+    const row = item.row ?? i;
+    if (typeof row !== "number" || !Number.isSafeInteger(row) || row < 0 || seen.has(row)) {
+      throw badRequest("Each row needs its own whole number.");
+    }
+    seen.add(row);
+    return {
+      row,
+      description: requiredText(item, "description", maxChars),
+      name: clippedText(item.name, "name", 100),
+      values: clippedText(item.values, "values", 200),
+      meaning: clippedText(item.meaning, "meaning", 300),
+    };
+  });
+  if (rows.length === 0) throw badRequest("rows must have at least one row.");
+  return rows;
 }

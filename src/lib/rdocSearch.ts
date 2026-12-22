@@ -1,7 +1,7 @@
 import { createMessage, estimateUnits, holdBudget, releaseHold, SONNET, type LlmContext } from "./research/llm";
 import { isFatalResearchError } from "./research/responses";
 import { getRdocMatrix, type RdocConstruct } from "./rdocMatrix";
-import { ROSETTA_DEADLINE_MS, ROSETTA_MAX_TOKENS, runRosettaSearch, wordOverlapScore, type RosettaResult } from "./rosettaSearch";
+import { CHOOSE_MAX_TOKENS, CHOOSE_PROMPT_BYTES, runRosettaSearch, wordOverlapScore, type RosettaResult } from "./rosettaSearch";
 
 export interface RdocResult {
     construct: RdocConstruct;
@@ -30,6 +30,7 @@ function buildCompactMatrixPrompt(constructs: RdocConstruct[]): string {
 }
 
 const RDOC_MAX_TOKENS = 1024;
+const RDOC_DEADLINE_MS = 45_000;
 const RDOC_MATCHES = 3;
 const PROMPT_OVERHEAD_BYTES = 4000; // fixed instructions around the variable text
 
@@ -51,7 +52,7 @@ export async function runRdocSearch(
     const hold = holdBudget(
         ctx,
         estimateUnits(SONNET, promptBytes, RDOC_MAX_TOKENS) +
-            RDOC_MATCHES * estimateUnits(SONNET, PROMPT_OVERHEAD_BYTES, ROSETTA_MAX_TOKENS)
+            RDOC_MATCHES * estimateUnits(SONNET, CHOOSE_PROMPT_BYTES, CHOOSE_MAX_TOKENS)
     );
     try {
         return await searchConstructs({ ...ctx, hold }, matrix.constructs, compactList, description, exclude);
@@ -112,7 +113,7 @@ Rules:
 - Keep each ndaSearchTerm short (1-4 words), clinical, and specific`,
                 },
             ],
-        }, ROSETTA_DEADLINE_MS);
+        }, RDOC_DEADLINE_MS);
 
         const text = msg.content[0];
         if (text.type === "text") {
@@ -143,7 +144,7 @@ Rules:
 
         let ndaElements: RosettaResult[] = [];
         try {
-            const ndaResp = await runRosettaSearch(ctx, primaryTerm, []);
+            const ndaResp = await runRosettaSearch(ctx, primaryTerm, [], terms.slice(1));
             ndaElements = ndaResp.results.slice(0, 5);
         } catch (err) {
             if (isFatalResearchError(err)) throw err;

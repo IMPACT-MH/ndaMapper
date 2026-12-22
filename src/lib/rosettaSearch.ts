@@ -1,43 +1,29 @@
 /**
- * Shared Rosetta NDA element search logic.
- * Used by both the Rosetta route and the element-harmonize route.
+ * Finds NDA elements for one plain-language description. Used by the Rosetta
+ * and RDoC routes. The word helpers below are also used by element-harmonize.
  */
 
-import { createMessage, SONNET, type LlmContext } from "./research/llm";
-import { isFatalResearchError } from "./research/responses";
+import { getElementIndex } from "./elementIndex";
+import type { LlmContext } from "./research/llm";
+import {
+    askForJson,
+    CHOOSING_RULES,
+    choiceSchema,
+    describeCandidates,
+    gatherCandidates,
+    listOf,
+    MATCH_DEADLINE_MS,
+    NDA_CONVENTIONS,
+    object,
+    structureList,
+    text,
+    toResults,
+    uncheckedResults,
+    type Choice,
+    type RosettaResult,
+} from "./rosettaMatch";
 
-const NDA_SEARCH_URL = "https://nda.nih.gov/api/search/nda/dataelement/full?size=50&highlight=false&ddsize=50";
-const NDA_ELEMENT_URL = "https://nda.nih.gov/api/datadictionary/dataelement";
-
-export const ROSETTA_MAX_TOKENS = 512;
-export const ROSETTA_DEADLINE_MS = 45_000;
-
-interface NdaSearchResult {
-    name?: string;
-    description?: string;
-    notes?: string;
-    dataStructures?: (string | { shortName?: string })[];
-    _score?: number;
-}
-
-interface NdaElementDetail {
-    name?: string;
-    description?: string;
-    notes?: string;
-    type?: string;
-    valueRange?: string;
-    dataStructures?: (string | { shortName?: string })[];
-}
-
-export interface RosettaResult {
-    name: string;
-    description: string;
-    notes?: string;
-    dataStructures: string[];
-    score: number;
-    matchedBy: "description" | "term" | "name-guess";
-    descriptionOverlap: number;
-}
+export type { RosettaResult } from "./rosettaMatch";
 
 export interface RosettaSearchResponse {
     searchTerms: string[];
@@ -45,28 +31,9 @@ export interface RosettaSearchResponse {
     results: RosettaResult[];
 }
 
-export function extractStructureNames(
-    ds: (string | { shortName?: string })[] | undefined
-): string[] {
-    if (!ds) return [];
-    return ds
-        .map((d) => (typeof d === "string" ? d : (d.shortName ?? "")))
-        .filter(Boolean);
-}
-
-async function fetchStructureElements(shortName: string): Promise<NdaElementDetail[]> {
-    try {
-        const res = await fetch(
-            `https://nda.nih.gov/api/datadictionary/datastructure/${encodeURIComponent(shortName)}`,
-            { signal: AbortSignal.timeout(10000) }
-        );
-        if (!res.ok) return [];
-        const data = await res.json() as { dataElements?: NdaElementDetail[] };
-        return data.dataElements ?? [];
-    } catch {
-        return [];
-    }
-}
+export const CHOOSE_MAX_TOKENS = 1200;
+/** Upper estimate of the choosing prompt, for callers that set budget aside first. */
+export const CHOOSE_PROMPT_BYTES = 30_000;
 
 const STOPWORDS = new Set([
     "are","you","the","is","do","did","does","was","were","have","has","had",
@@ -112,217 +79,78 @@ export function preprocessMatchText(elementName: string, description: string, no
     return `${text} ${expanded}`.trim();
 }
 
-async function searchNDA(query: string): Promise<{ results: NdaSearchResult[]; matchedBy: "description" | "term" }> {
-    try {
-        const res = await fetch(NDA_SEARCH_URL, {
-            method: "POST",
-            headers: { "Content-Type": "text/plain" },
-            body: query,
-            signal: AbortSignal.timeout(12000),
-        });
-        if (!res.ok) return { results: [], matchedBy: "term" };
-        const data = await res.json() as { datadict?: { results?: NdaSearchResult[] } };
-        return {
-            results: data?.datadict?.results ?? [],
-            matchedBy: query.length > 40 ? "description" : "term",
-        };
-    } catch {
-        return { results: [], matchedBy: "term" };
-    }
+const strings = (value: unknown, max: number): string[] =>
+    (Array.isArray(value) ? value : [])
+        .filter((v): v is string => typeof v === "string" && v.trim() !== "" && v.length <= 200)
+        .slice(0, max);
+
+interface SearchTargets {
+    searchTerms: string[];
+    candidateNames: string[];
+    structures: string[];
 }
 
-async function fetchElementDetail(name: string): Promise<NdaElementDetail | null> {
-    try {
-        const res = await fetch(`${NDA_ELEMENT_URL}/${encodeURIComponent(name)}`, {
-            signal: AbortSignal.timeout(8000),
-        });
-        if (!res.ok) return null;
-        return await res.json() as NdaElementDetail;
-    } catch {
-        return null;
-    }
+/** Works out what the description means and where to look for it. */
+async function findSearchTargets(ctx: LlmContext, description: string): Promise<SearchTargets> {
+    const index = await getElementIndex();
+    const answer = await askForJson<SearchTargets>(ctx, {
+        system: `You know the NIMH Data Archive (NDA) data dictionary and clinical measurement well. Given a description of a research variable, say where to look for it in NDA.
+
+- searchTerms: 2 to 4 short phrases worded the way an NDA element description would word this variable. Include the full question text if it is an item from a known questionnaire.
+- candidateNames: up to 6 likely NDA element names.
+- structures: up to 3 structure short names likely to hold it, best first. Prefer the IMPACT-MH list below; use another NDA structure only if none there fits.
+
+${NDA_CONVENTIONS}
+
+IMPACT-MH structures:
+${structureList(index)}`,
+        prompt: `Variable description: ${JSON.stringify(description)}`,
+        schema: object({ searchTerms: listOf(text), candidateNames: listOf(text), structures: listOf(text) }),
+        maxTokens: 512,
+        deadlineMs: MATCH_DEADLINE_MS,
+    });
+    return {
+        searchTerms: strings(answer?.searchTerms, 4),
+        candidateNames: strings(answer?.candidateNames, 6),
+        structures: strings(answer?.structures, 3),
+    };
 }
 
 /**
- * Run a full Rosetta search for a natural language description.
- * Uses Claude to extract search terms, then searches NDA Elasticsearch,
- * scores and deduplicates results.
+ * Finds the best NDA elements for a description. Pass knownTerms when the search
+ * phrases are already known, which saves one of the two LLM calls.
  */
 export async function runRosettaSearch(
     ctx: LlmContext,
     description: string,
-    exclude: string[] = []
+    exclude: string[] = [],
+    knownTerms?: string[]
 ): Promise<RosettaSearchResponse> {
-    const excludeSet = new Set(exclude.map((s) => s.toLowerCase()));
+    const targets = knownTerms
+        ? { searchTerms: knownTerms, candidateNames: [], structures: [] }
+        : await findSearchTargets(ctx, description);
+    const { searchTerms, candidateNames } = targets;
 
-    let searchTerms: string[] = [];
-    let candidateNames: string[] = [];
-    let structureShortNames: string[] = [];
-
-    try {
-        const msg = await createMessage(ctx, {
-            model: SONNET,
-            max_tokens: ROSETTA_MAX_TOKENS,
-            temperature: 0,
-            messages: [
-                {
-                    role: "user",
-                    content: `You are an expert in the NIMH Data Archive (NDA) data dictionary and clinical psychology measurement.
-Given a research variable description, identify what is being measured and return search targets.
-
-Description: "${description}"
-
-Return ONLY valid JSON (no markdown, no explanation):
-{
-  "searchTerms": ["2-4 concise NDA-style keyword phrases — prefer specific clinical terms over generic ones"],
-  "candidateNames": ["up to 6 guesses at the actual NDA element name in snake_case, e.g. erq_1, bdi_01, interview_age"],
-  "structureShortNames": ["up to 2 guesses at the NDA data structure shortName that would contain this element, e.g. emrq01, bdi01, phq901"]
-}
-
-Tips:
-- If the description is a Likert-scale item from a known questionnaire (ERQ, BDI, PHQ-9, GAD-7, PCL, etc.), identify the questionnaire and guess the element name using its conventional NDA pattern (scale_itemNumber), e.g. erq_1, phq_01, bdi_01.
-- If the description asks about a demographic/status attribute (military service, veteran status, age, race, sex, education, etc.), the NDA element name is usually a direct compound noun: military_service, veteran, interview_age, race, sex, educat, employment_status.
-- Prefer the simplest plausible name: "serve/serving in the military" → military_service, not active_duty_status.`,
-                },
-            ],
-        }, ROSETTA_DEADLINE_MS);
-
-        const text = msg.content[0];
-        if (text.type === "text") {
-            const raw = text.text.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "");
-            const parsed = JSON.parse(raw) as { searchTerms?: string[]; candidateNames?: string[]; structureShortNames?: string[] };
-            searchTerms = Array.isArray(parsed.searchTerms) ? parsed.searchTerms.slice(0, 4) : [];
-            candidateNames = Array.isArray(parsed.candidateNames) ? parsed.candidateNames.slice(0, 6) : [];
-            structureShortNames = Array.isArray(parsed.structureShortNames) ? parsed.structureShortNames.slice(0, 2) : [];
-        }
-    } catch (err) {
-        if (isFatalResearchError(err)) throw err;
-        console.warn("[rosettaSearch] LLM term extraction failed, falling back to direct search:", err instanceof Error ? err.message : String(err));
-    }
-
-    // Parallel NDA searches
-    const queries: Array<{ query: string; matchedBy: "description" | "term" }> = [
-        { query: description, matchedBy: "description" },
-        ...searchTerms.map((t) => ({ query: t, matchedBy: "term" as const })),
-    ];
-
-    const [searchResponses, nameGuessDetails, structureElementGroups] = await Promise.all([
-        Promise.all(queries.map(({ query, matchedBy }) =>
-            searchNDA(query).then((r) => ({ ...r, requestedMatchedBy: matchedBy }))
-        )),
-        Promise.all(candidateNames.map((name) =>
-            fetchElementDetail(name).then((detail) => ({ name, detail }))
-        )),
-        Promise.all(structureShortNames.map((sn) => fetchStructureElements(sn))),
-    ]);
-
-    // Merge and de-duplicate by element name
-    const scoreMap = new Map<string, { score: number; matchedBy: "description" | "term" | "name-guess" }>();
-    const structureElementCache = new Map<string, NdaElementDetail>();
-
-    for (const { results, requestedMatchedBy } of searchResponses) {
-        for (const result of results) {
-            if (!result.name) continue;
-            const existing = scoreMap.get(result.name);
-            const score = result._score ?? 0;
-            if (!existing || score > existing.score) {
-                scoreMap.set(result.name, { score, matchedBy: requestedMatchedBy });
-            }
-        }
-    }
-
-    // Name-guess hits
-    for (const { detail } of nameGuessDetails) {
-        if (detail?.name && !scoreMap.has(detail.name)) {
-            scoreMap.set(detail.name, { score: 50, matchedBy: "name-guess" });
-        }
-    }
-
-    // Structure-based discovery
-    for (const elements of structureElementGroups) {
-        for (const el of elements) {
-            if (!el.name) continue;
-            const overlap = wordOverlapScore(description, el.description ?? "");
-            if (overlap < 0.3) continue;
-            const syntheticScore = 500 + overlap * 500;
-            const existing = scoreMap.get(el.name);
-            if (!existing || syntheticScore > existing.score) {
-                scoreMap.set(el.name, { score: syntheticScore, matchedBy: "name-guess" });
-            }
-            structureElementCache.set(el.name, el);
-        }
-    }
-
-    // Collect all raw ES results for description lookup
-    const allResults = new Map<string, NdaSearchResult>();
-    for (const { results } of searchResponses) {
-        for (const result of results) {
-            if (result.name && !allResults.has(result.name)) {
-                allResults.set(result.name, result);
-            }
-        }
-    }
-    for (const { detail } of nameGuessDetails) {
-        if (detail?.name && !allResults.has(detail.name)) {
-            allResults.set(detail.name, detail as NdaSearchResult);
-        }
-    }
-
-    // Sort by score, take top 20 to enrich
-    const ranked = Array.from(scoreMap.entries())
-        .sort((a, b) => b[1].score - a[1].score)
-        .slice(0, 20);
-
-    // Fetch full element details for top results
-    const detailCache = new Map<string, NdaElementDetail | null>();
-    for (const { name, detail } of nameGuessDetails) {
-        if (detail) detailCache.set(name, detail);
-        if (detail?.name) detailCache.set(detail.name, detail);
-    }
-    for (const [name, el] of structureElementCache) {
-        detailCache.set(name, el);
-    }
-
-    await Promise.all(
-        ranked
-            .filter(([name]) => !detailCache.has(name))
-            .map(([name]) =>
-                fetchElementDetail(name).then((d) => detailCache.set(name, d))
-            )
+    const candidates = await gatherCandidates(
+        [{ queries: [description, ...searchTerms], names: candidateNames }],
+        targets.structures,
+        { perRow: 40, wholeStructureUpTo: 0, exclude: new Set(exclude.map((s) => s.toLowerCase())) }
     );
+    if (candidates.elements.length === 0) return { searchTerms, candidateNames, results: [] };
 
-    // Build final results
-    const results: RosettaResult[] = ranked
-        .map(([name, { score, matchedBy }]) => {
-            const detail = detailCache.get(name);
-            const esResult = allResults.get(name);
-            const desc = detail?.description ?? esResult?.description ?? "";
-            const dataStructures = extractStructureNames(
-                detail?.dataStructures ?? esResult?.dataStructures
-            );
-            return {
-                name,
-                description: desc,
-                notes: detail?.notes ?? esResult?.notes,
-                dataStructures,
-                score,
-                matchedBy,
-                descriptionOverlap: wordOverlapScore(description, desc),
-            };
-        })
-        .filter((r) => r.name && !excludeSet.has(r.name.toLowerCase()))
-        .sort((a, b) => {
-            const aOverlap = wordOverlapScore(description, a.description);
-            const bOverlap = wordOverlapScore(description, b.description);
-            // If one result's description meaningfully better matches the query, it wins
-            if (Math.abs(aOverlap - bOverlap) > 0.25) return bOverlap - aOverlap;
-            const aggregatePattern = /\b(total|sum|score|subscale|facet|composite|index|average|mean|aggregate)\b/i;
-            const aIsAggregate = aggregatePattern.test(a.description) && !aggregatePattern.test(a.name);
-            const bIsAggregate = aggregatePattern.test(b.description) && !aggregatePattern.test(b.name);
-            if (aIsAggregate !== bIsAggregate) return aIsAggregate ? 1 : -1;
-            return b.score - a.score;
-        })
-        .slice(0, 10);
+    const answer = await askForJson<{ matches: Choice[] }>(ctx, {
+        system: `You match a research variable to the element of the NIMH Data Archive (NDA) data dictionary that stores it. Choose only from the numbered candidates.
 
+${NDA_CONVENTIONS}
+
+${CHOOSING_RULES}
+
+Return up to 6 matches, best first. For each give the candidate's number as id, the structure from its "in" list that suits this variable best, the fit, and a reason of at most 15 words.`,
+        prompt: `Candidates:\n${describeCandidates(candidates)}\n\nVariable description: ${JSON.stringify(description)}`,
+        schema: object({ matches: listOf(choiceSchema) }),
+        maxTokens: CHOOSE_MAX_TOKENS,
+        deadlineMs: MATCH_DEADLINE_MS,
+    });
+    const results = answer ? (await toResults(answer.matches, candidates)).slice(0, 6) : uncheckedResults(candidates, 6);
     return { searchTerms, candidateNames, results };
 }

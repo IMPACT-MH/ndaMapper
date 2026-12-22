@@ -29,6 +29,10 @@ const MANY = {
   suggestions: [...NAMES, ...NAMES].map((shortName) => ({ shortName, title: "t", relevanceReason: "r", confidence: "high" })),
   reasoning: "ok",
 };
+// One real candidate, with an invented structure, among picks that are not on the list
+const pick = (id, fit = "exact") => ({ id, structure: "invented01", fit, reason: "r" });
+const matches = [pick(9999), pick(-1), pick("1"), pick(1, "great"), pick(1), pick(1)];
+const PICKS = { matches, version: "none", rows: [{ row: 7, matches }, { row: 99, matches }] };
 const edits = []; // changes that reached the fake backend
 const USAGE = { input_tokens: 100, output_tokens: 20 };
 
@@ -38,7 +42,10 @@ const stub = http.createServer(async (req, res) => {
     res.end(JSON.stringify(data));
   };
   if (req.url === "/api/v1/data-structures") {
-    return json(200, { dataStructures: Object.fromEntries(NAMES.map((n) => [n, { shortName: n, title: n }])) });
+    return json(200, { dataStructures: {
+      ...Object.fromEntries(NAMES.map((n) => [n, { shortName: n, title: n }])),
+      zzz_people01: { shortName: "zzz_people01", title: "People", dataElements: [{ name: "zzz_shoe_size", description: "Shoe size zzzpick" }] },
+    } });
   }
   if (req.url === "/api/v1/tags") return json(200, []);
 
@@ -85,7 +92,7 @@ const stub = http.createServer(async (req, res) => {
   }
   const content = body.tools
     ? [{ type: "tool_use", id: "t", name: body.tools[0].name, input: raw.includes("CASE_MANY") ? MANY : { suggestions: [], reasoning: "ok" } }]
-    : [{ type: "text", text: "{}" }];
+    : [{ type: "text", text: raw.includes("zzzpick") ? JSON.stringify(PICKS) : "{}" }];
   done(() => json(200, { id: "m", type: "message", role: "assistant", model: body.model, content, stop_reason: "end_turn", stop_sequence: null, usage: USAGE }));
 });
 
@@ -160,7 +167,7 @@ const ask = (question = "Which instruments measure sleep?", extra = {}) => ({ qu
 const budgetTotal = (db) =>
   new DatabaseSync(db, { readOnly: true }).prepare("SELECT units FROM budget WHERE key = 'global'").get()?.units ?? 0;
 const relaxed = { RESEARCH_RATE_HEAVY_PER_MIN_SESSION: "1000", RESEARCH_RATE_HEAVY_PER_MIN_IP: "1000" };
-const LLM_ROUTES = ["analyze", "suggest", "harmonize", "element-harmonize", "rosetta", "rosetta/omap", "rosetta/rdoc", "mock"];
+const LLM_ROUTES = ["analyze", "suggest", "harmonize", "element-harmonize", "rosetta", "rosetta/omap", "rosetta/rdoc", "rosetta/plan", "rosetta/match", "mock"];
 
 before(async () => {
   await new Promise((r) => stub.listen(0, "127.0.0.1", r));
@@ -260,6 +267,12 @@ test("bad input returns 400 or 413 and never reaches the LLM", async () => {
     ["rosetta", { description: 5 }],
     ["rosetta", { description: "x".repeat(1001) }],
     ["rosetta", { description: "x", exclude: "x" }],
+    ["rosetta/plan", {}],
+    ["rosetta/plan", { rows: Array.from({ length: 101 }, () => ({ description: "x" })) }],
+    ["rosetta/plan", { rows: [{ description: "x", row: 1 }, { description: "y", row: 1 }] }],
+    ["rosetta/match", { rows: Array.from({ length: 11 }, () => ({ description: "x" })) }],
+    ["rosetta/match", { rows: [{ description: "x".repeat(1001) }] }],
+    ["rosetta/match", { rows: [{ description: "x" }], structures: ["../x"] }],
     ["rosetta/omap", { description: "x", exclude: ["1"] }],
     ["rosetta/rdoc", { description: "x", exclude: [1] }],
   ];
@@ -285,6 +298,34 @@ test("long history is trimmed to recent turns starting with the user", async () 
   assert.equal(messages.length, 13);
   assert.equal(messages[0].role, "user");
   assert.equal(messages.at(-2).content, "turn 29");
+  await s.stop();
+});
+
+test("rosetta only returns elements and structures that exist", async () => {
+  const s = await start();
+  const cookie = await s.login();
+  const check = (results) => {
+    assert.equal(results.length, 1);
+    assert.ok(results[0].name);
+    assert.equal(results[0].fit, "exact");
+    assert.ok(!results[0].dataStructures.includes("invented01"));
+  };
+  const single = await s.call("rosetta", { body: { description: "zzzpick" }, cookie });
+  assert.equal(single.status, 200);
+  check((await single.json()).results);
+
+  const match = await s.call("rosetta/match", { body: { structures: ["zzz_people01"], rows: [{ row: 7, description: "zzzpick" }] }, cookie });
+  assert.equal(match.status, 200);
+  const { rows } = await match.json();
+  assert.deepEqual(rows.map((r) => r.row), [7]);
+  check(rows[0].results);
+  assert.equal(rows[0].results[0].name, "zzz_shoe_size");
+
+  // Every row is planned exactly once even when the model leaves them all out
+  const plan = await s.call("rosetta/plan", { body: { rows: Array.from({ length: 23 }, (_, i) => ({ description: `v${i}` })) }, cookie });
+  const { batches } = await plan.json();
+  assert.deepEqual(batches.map((b) => b.rows.length), [10, 10, 3]);
+  assert.deepEqual(batches.flatMap((b) => b.rows.map((r) => r.row)), Array.from({ length: 23 }, (_, i) => i));
   await s.stop();
 });
 

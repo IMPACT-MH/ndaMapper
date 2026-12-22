@@ -155,6 +155,15 @@ The Research Assistant and Rosetta routes call a paid LLM, so they are locked do
 - `analyze`, `harmonize` and `mock` are off by default (`RESEARCH_ENABLED_ROUTES`)
 - Do not add CORS headers to these routes, and read the client IP only from `X-Real-IP` (set by nginx)
 
+### Rosetta Matching (NDA mode)
+
+- **`src/lib/elementIndex.ts`** - In-memory search index of every element in the IMPACT-MH structures (rebuilt daily, about 17,000 elements), plus cached NDA dictionary lookups
+- **`src/lib/rosettaMatch.ts`** - Gathers real candidates, then the LLM chooses among them by number. Anything not on the list is dropped. The matching rules (`NDA_CONVENTIONS`, `CHOOSING_RULES`) live here
+- **`src/lib/rosettaSearch.ts`** - One description: two LLM calls (where to look, then choose). RDoC reuses it with known terms, which takes one call
+- **`src/lib/rosettaBatch.ts`** - A whole CSV: `rosetta/plan` reads every row and groups them, `rosetta/match` matches up to 10 related rows together. Both count as the `rosetta` route
+- **`src/utils/rosettaCsv.ts`** - Reads the CSV; recognises description, name and values columns and REDCap data dictionaries
+- **`scripts/rosetta-eval/`** - Cases with known answers. Run it before and after changing prompts or candidate search; it uses the real API (about $2 for everything). Do not tune against the `fresh` set
+
 ## Important Notes
 
 - All searches use debouncing (300ms) to avoid excessive API calls

@@ -13,15 +13,19 @@ import {
     Download,
     Trash2,
 } from "lucide-react";
-import { parseCSV } from "@/utils/csvUtils";
+import { readRosettaCsv, type RosettaCsvRow } from "@/utils/rosettaCsv";
 import { abortableDelay, describeError, ResearchApiError, researchFetch } from "@/lib/researchClient";
 import type { ResearchSessionState } from "@/hooks/useResearchSession";
 import AccessCodePanel from "./AccessCodePanel";
 import type { RosettaResult } from "@/app/api/v1/research/rosetta/route";
+import type { CsvBatch } from "@/app/api/v1/research/rosetta/plan/route";
 import type { OmapResult } from "@/app/api/v1/research/rosetta/omap/route";
 import type { RdocResult } from "@/app/api/v1/research/rosetta/rdoc/route";
 
 const MAX_RATE_LIMIT_WAITS = 5;
+const MAX_CSV_ROWS = 100;
+const PARALLEL_BATCHES = 2; // the server allows two AI requests at a time per person
+const PLAN_TEXT_CHARS = 40_000; // keeps the overview request under the size limit
 
 // These would fail every remaining row, so the batch stops instead
 const BATCH_STOP_CODES = new Set<string>([
@@ -72,6 +76,8 @@ interface StoredRosettaSession {
     singleOmapResult: { results: OmapResult[]; searchTerms: string[] } | null;
     singleRdocResult: { results: RdocResult[]; searchTerms: string[] } | null;
     csvRows: string[];
+    csvDetails?: RosettaCsvRow[];
+    csvBatches?: CsvBatch[];
     ndaBatchState: Record<string, RowState>;
     omapBatchState: Record<string, RowState>;
     rdocBatchState: Record<string, RowState>;
@@ -145,6 +151,21 @@ function confidenceLabel(
     return { label: "Low", color: "text-gray-500 bg-gray-50" };
 }
 
+function ndaConfidence(result: RosettaResult): { label: string; color: string } {
+    if (result.fit === "exact") return { label: "Exact", color: "text-indigo-600 bg-indigo-100" };
+    if (result.fit === "strong") return { label: "Strong", color: "text-green-700 bg-green-50" };
+    if (result.fit === "possible") return { label: "Check this", color: "text-yellow-700 bg-yellow-50" };
+    // Results saved in the browser by an older version
+    return confidenceLabel(result.score, result.matchedBy, result.descriptionOverlap);
+}
+
+const MAX_STRUCTURES_ON_CARD = 6;
+
+const groupKeyOf = (batch: CsvBatch) => `${batch.label}|${batch.structures.join(",")}`;
+
+const isGoodFit = (result: RosettaResult | undefined): result is RosettaResult =>
+    result?.fit === "exact" || result?.fit === "strong";
+
 function ResultCard({
     result,
     databaseFilterEnabled,
@@ -166,7 +187,7 @@ function ResultCard({
     selected?: boolean;
     onSelect?: () => void;
 }) {
-    const conf = confidenceLabel(result.score, result.matchedBy, result.descriptionOverlap);
+    const conf = ndaConfidence(result);
     const dbStructures = databaseFilterEnabled
         ? result.dataStructures.filter((s) =>
               databaseStructures
@@ -178,6 +199,10 @@ function ResultCard({
     const displayStructures = databaseFilterEnabled
         ? dbStructures
         : result.dataStructures;
+
+    const structureTotal = databaseFilterEnabled
+        ? displayStructures.length
+        : Math.max(result.structureCount ?? 0, displayStructures.length);
 
     return (
         <div
@@ -228,16 +253,8 @@ function ResultCard({
 
             {displayStructures.length > 0 && (
                 <div className="flex flex-wrap gap-1 mt-1.5">
-                    {(() => {
-                        const dbSet = new Set(databaseStructures.map((d) => d.toLowerCase()));
-                        const sortedStructures = [...displayStructures].sort((a, b) => {
-                            const aInDb = dbSet.has(a.toLowerCase());
-                            const bInDb = dbSet.has(b.toLowerCase());
-                            if (aInDb !== bInDb) return aInDb ? -1 : 1;
-                            return 0;
-                        });
-                        return sortedStructures;
-                    })().map((s) => {
+                    {/* The best structure comes first, so keep the order */}
+                    {displayStructures.slice(0, MAX_STRUCTURES_ON_CARD).map((s) => {
                         const sInDb = databaseStructures
                             .map((d) => d.toLowerCase())
                             .includes(s.toLowerCase());
@@ -264,6 +281,11 @@ function ResultCard({
                             </span>
                         );
                     })}
+                    {structureTotal > MAX_STRUCTURES_ON_CARD && (
+                        <span className="text-xs text-gray-400 self-center">
+                            +{(structureTotal - MAX_STRUCTURES_ON_CARD).toLocaleString()} more
+                        </span>
+                    )}
                 </div>
             )}
 
@@ -272,6 +294,7 @@ function ResultCard({
                     &ldquo;{result.description}&rdquo;
                 </p>
             )}
+            {result.reason && <p className="text-xs text-gray-500 mt-1">{result.reason}</p>}
             {!result.description && (
                 <p className="text-xs text-gray-400 mt-1.5 italic">
                     No description available
@@ -457,6 +480,9 @@ export default function Rosetta({
 
     // CSV batch state — one per source mode for clean separation
     const [csvRows, setCsvRows] = useState<string[]>([]);
+    const [csvDetails, setCsvDetails] = useState<RosettaCsvRow[]>([]);
+    const [csvBatches, setCsvBatches] = useState<CsvBatch[]>([]); // NDA only: related rows, matched together
+    const [structureDrafts, setStructureDrafts] = useState<Record<string, string>>({});
     const [ndaBatchState, setNdaBatchState] = useState<Record<number, RowState>>({});
     const [omapBatchState, setOmapBatchState] = useState<Record<number, RowState>>({});
     const [rdocBatchState, setRdocBatchState] = useState<Record<number, RowState>>({});
@@ -484,6 +510,28 @@ export default function Rosetta({
 
     const hasDoneRows = csvRows.some((_, i) => activeBatchState[i]?.status === "done");
     const canContinue = hasDoneRows && unfinishedRows.length > 0;
+
+    const showGroups = sourceMode === "nda" && csvBatches.length > 0;
+    const groupByRow = new Map(csvBatches.flatMap((b) => b.rows.map((r) => [r.row, b] as const)));
+    // Related rows are shown together; rows without a group keep their place at the end
+    const rowOrder = showGroups
+        ? [...new Set([...groupByRow.keys(), ...csvRows.keys()])].filter((i) => i < csvRows.length)
+        : [...csvRows.keys()];
+
+    const allResultsOf = (i: number) => filterNdaResults(ndaBatchState[i]?.rawResults ?? []);
+    /** Rows with a good top match that the user has not decided on yet. */
+    const acceptable = sourceMode === "nda"
+        ? rowOrder.filter((i) => !selections[i] && ndaBatchState[i]?.status === "done" && isGoodFit(allResultsOf(i)[0]))
+        : [];
+
+    /** Rows whose chosen (or top) element is also used by another row. */
+    const usedBy = new Map<string, number[]>();
+    if (sourceMode === "nda") {
+        for (const i of rowOrder) {
+            const used = selections[i] ?? allResultsOf(i)[0];
+            if (used && (selections[i] || isGoodFit(used))) usedBy.set(used.name, [...(usedBy.get(used.name) ?? []), i]);
+        }
+    }
 
     /** Stops every CSV search and disowns it, so it cannot write into cleared state. */
     const discardBatch = useCallback(() => {
@@ -513,6 +561,9 @@ export default function Rosetta({
         setSingleRdocResult(null);
         setSingleError(null);
         setCsvRows([]);
+        setCsvDetails([]);
+        setCsvBatches([]);
+        setStructureDrafts({});
         setNdaBatchState({});
         setOmapBatchState({});
         setRdocBatchState({});
@@ -542,6 +593,8 @@ export default function Rosetta({
         if (session.singleOmapResult) setSingleOmapResult(session.singleOmapResult);
         if (session.singleRdocResult) setSingleRdocResult(session.singleRdocResult);
         if (session.csvRows?.length > 0) setCsvRows(session.csvRows);
+        if (session.csvDetails) setCsvDetails(session.csvDetails);
+        if (session.csvBatches) setCsvBatches(session.csvBatches);
         if (session.ndaBatchState && Object.keys(session.ndaBatchState).length > 0)
             setNdaBatchState(session.ndaBatchState as Record<number, RowState>);
         if (session.omapBatchState && Object.keys(session.omapBatchState).length > 0)
@@ -571,7 +624,7 @@ export default function Rosetta({
         const cleanBS = (bs: Record<number, RowState>) =>
             Object.fromEntries(Object.entries(bs).filter(([, v]) => v.status === "done" || v.status === "error"));
         saveRosettaSession({
-            mode, query, singleResult, singleOmapResult, singleRdocResult, csvRows,
+            mode, query, singleResult, singleOmapResult, singleRdocResult, csvRows, csvDetails, csvBatches,
             ndaBatchState: cleanBS(ndaBatchState),
             omapBatchState: cleanBS(omapBatchState),
             rdocBatchState: cleanBS(rdocBatchState),
@@ -579,23 +632,16 @@ export default function Rosetta({
             omapSelections: omapSelections as Record<string, OmapResult>,
             rdocSelections: rdocSelections as Record<string, RdocResult>,
         });
-    }, [mounted, mode, query, singleResult, singleOmapResult, singleRdocResult, csvRows, ndaBatchState, omapBatchState, rdocBatchState, selections, omapSelections, rdocSelections]);
+    }, [mounted, mode, query, singleResult, singleOmapResult, singleRdocResult, csvRows, csvDetails, csvBatches, ndaBatchState, omapBatchState, rdocBatchState, selections, omapSelections, rdocSelections]);
 
-    const filterNdaResults = (results: RosettaResult[]): RosettaResult[] => {
+    function filterNdaResults(results: RosettaResult[]): RosettaResult[] {
         const dbSet = new Set(databaseStructures.map((s) => s.toLowerCase()));
         const isInDb = (r: RosettaResult) =>
             r.dataStructures.some((s) => dbSet.has(s.toLowerCase()));
 
-        const filtered =
-            databaseFilterEnabled && databaseStructures.length > 0
-                ? results.filter(isInDb)
-                : results;
-
-        return [
-            ...filtered.filter(isInDb),
-            ...filtered.filter((r) => !isInDb(r)),
-        ];
-    };
+        // Keep the order: it is the ranking
+        return databaseFilterEnabled && databaseStructures.length > 0 ? results.filter(isInDb) : results;
+    }
 
     const runNdaSearch = async (description: string, exclude: string[] = [], signal?: AbortSignal) => {
         const res = await researchFetch("rosetta", { description, exclude: exclude.slice(-200) }, signal);
@@ -653,13 +699,17 @@ export default function Rosetta({
         reader.onload = (e) => {
             discardBatch();
             const text = e.target?.result as string;
-            const rows = parseCSV(text)
-                .map((row) => (row[0] ?? "").trim())
-                .filter(Boolean);
-            // Skip header row if it looks like a header (e.g., "description", "Description")
-            const startIdx =
-                rows.length > 0 && /^description$/i.test(rows[0]) ? 1 : 0;
-            setCsvRows(rows.slice(startIdx, 100)); // cap at 100 rows
+            const rows = readRosettaCsv(text);
+            const kept = rows.slice(0, MAX_CSV_ROWS);
+            setCsvRows(kept.map((r) => r.description));
+            setCsvDetails(kept);
+            setCsvBatches([]);
+            setStructureDrafts({});
+            setSelections({});
+            setOmapSelections({});
+            setRdocSelections({});
+            if (rows.length > MAX_CSV_ROWS)
+                setBatchMessage(`Only the first ${MAX_CSV_ROWS} of ${rows.length} rows were loaded.`);
             setNdaBatchState({});
             setOmapBatchState({});
             setRdocBatchState({});
@@ -716,16 +766,19 @@ export default function Rosetta({
             downloadFile("rosetta-omap-mapping.csv", [header, ...rows].map((r) => r.map(escape).join(",")).join("\n"), "text/csv");
             return;
         }
-        const header = ["input_description", "element_name", "data_structures", "nda_description", "confidence"];
+        const header = ["input_description", "element_name", "data_structures", "nda_description", "confidence", "best_structure", "variable_name", "reason"];
         const rows = csvRows.map((row, i) => {
             const sel = selections[i];
-            if (!sel) return [row, "", "", "", ""];
+            if (!sel) return [row, "", "", "", "", "", csvDetails[i]?.name ?? "", ""];
             return [
                 row,
                 sel.name,
                 sel.dataStructures.join("|"),
                 sel.description,
-                confidenceLabel(sel.score, sel.matchedBy, sel.descriptionOverlap).label,
+                ndaConfidence(sel).label,
+                sel.dataStructures[0] ?? "",
+                csvDetails[i]?.name ?? "",
+                sel.reason ?? "",
             ];
         });
         const escape = (v: string) => `"${v.replace(/"/g, '""')}"`;
@@ -777,10 +830,90 @@ export default function Rosetta({
                 dataStructures: sel.dataStructures,
                 ndaDescription: sel.description,
                 notes: sel.notes ?? null,
-                confidence: confidenceLabel(sel.score, sel.matchedBy, sel.descriptionOverlap).label,
+                confidence: ndaConfidence(sel).label,
+                bestStructure: sel.dataStructures[0] ?? null,
+                variableName: csvDetails[i]?.name ?? null,
+                reason: sel.reason ?? null,
             };
         });
         downloadFile("rosetta-mapping.json", JSON.stringify(data, null, 2), "application/json");
+    };
+
+    const planRows = async (rows: number[], signal?: AbortSignal): Promise<CsvBatch[]> => {
+        const maxChars = Math.min(maxDescriptionChars, Math.floor(PLAN_TEXT_CHARS / rows.length));
+        const body = {
+            rows: rows.map((i) => ({
+                row: i,
+                description: csvRows[i].slice(0, maxChars),
+                name: csvDetails[i]?.name?.slice(0, 100),
+                values: csvDetails[i]?.values?.slice(0, 80),
+            })),
+        };
+        const res = await researchFetch("rosetta/plan", body, signal);
+        return ((await res.json()) as { batches: CsvBatch[] }).batches;
+    };
+
+    const matchRows = async (batch: CsvBatch, signal?: AbortSignal): Promise<Record<number, RowState>> => {
+        const body = {
+            label: batch.label,
+            structures: batch.structures,
+            rows: batch.rows.map(({ row, meaning }) => ({
+                row,
+                meaning,
+                description: csvRows[row],
+                name: csvDetails[row]?.name?.slice(0, 100),
+                values: csvDetails[row]?.values?.slice(0, 200),
+            })),
+        };
+        const res = await researchFetch("rosetta/match", body, signal);
+        const data = (await res.json()) as { rows: Array<{ row: number; results: RosettaResult[] }> };
+        return Object.fromEntries(data.rows.map((r) => [r.row, { status: "done" as const, rawResults: r.results }]));
+    };
+
+    /** Matches a whole group again, using the structure the user chose. */
+    const rematchGroup = async (key: string, structure: string) => {
+        if (batchProcessing || session.locked) return;
+        const { signal } = rowAbortRef.current;
+        const isMember = (b: CsvBatch) => groupKeyOf(b) === key;
+        const members = csvBatches.filter(isMember).map((b) => ({ ...b, structures: [structure] }));
+        const rows = members.flatMap((b) => b.rows.map((r) => r.row));
+        const before = ndaBatchState;
+        setBatchMessage(null);
+        setNdaBatchState((prev) => ({ ...prev, ...Object.fromEntries(rows.map((i) => [i, { status: "loading" as const }])) }));
+        const restore = (indexes: number[]) =>
+            setNdaBatchState((prev) => {
+                const next = { ...prev };
+                for (const i of indexes) {
+                    if (before[i]) next[i] = before[i];
+                    else delete next[i];
+                }
+                return next;
+            });
+        setBatchProcessing(true);
+        const done = new Set<number>();
+        try {
+            for (const batch of members) {
+                const result = await matchRows(batch, signal);
+                if (signal.aborted) return;
+                setNdaBatchState((prev) => ({ ...prev, ...result }));
+                setSelections((prev) => Object.fromEntries(Object.entries(prev).filter(([i]) => !(i in result))));
+                batch.rows.forEach((r) => done.add(r.row));
+            }
+            setCsvBatches((prev) => prev.map((b) => (isMember(b) ? { ...b, structures: [structure] } : b)));
+        } catch (err) {
+            if (signal.aborted) return;
+            restore(rows.filter((i) => !done.has(i)));
+            setBatchMessage(describeError(err));
+        } finally {
+            setBatchProcessing(false);
+        }
+    };
+
+    /** What the row means, for searches that look at it alone. */
+    const rowSearchText = (i: number) => {
+        const meaning = csvBatches.flatMap((b) => b.rows).find((r) => r.row === i)?.meaning;
+        const full = meaning && meaning !== csvRows[i] ? `${csvRows[i]} (${meaning})` : csvRows[i];
+        return full.length <= maxDescriptionChars ? full : csvRows[i];
     };
 
     /** Runs one description through the given source and returns its row state. */
@@ -818,7 +951,11 @@ export default function Rosetta({
         if (!canContinue) {
             if (source === "omap") setOmapSelections({});
             else if (source === "rdoc") setRdocSelections({});
-            else setSelections({});
+            else {
+                setSelections({});
+                setCsvBatches([]);
+                setStructureDrafts({});
+            }
             setExpandedRows(new Set());
         }
         setBS((prev) => ({
@@ -833,40 +970,76 @@ export default function Rosetta({
             ...Object.fromEntries(rowsToRun.map((i) => [i, { status: "loading" as const }])),
         }));
 
-        /** Returns false when the whole batch should stop. */
-        const processRow = async (i: number): Promise<boolean> => {
-            for (let attempt = 0; ; attempt++) {
+        let stopped = false;
+        /** Runs one request, waiting out rate limits. Returns null if it failed or the batch should stop. */
+        const attempt = async <T,>(work: () => Promise<T>, onError: (message: string) => void): Promise<T | null> => {
+            for (let tries = 0; !stopped && !abort.signal.aborted; tries++) {
                 try {
-                    const result = await searchRow(source, csvRows[i], abort.signal);
-                    setBS((prev) => ({ ...prev, [i]: result }));
-                    const matches = result.rawResults ?? result.omapResults ?? result.rdocResults ?? [];
-                    if (i === 0 && matches.length > 0)
-                        setExpandedRows((prev) => new Set([...prev, i]));
-                    return true;
+                    return await work();
                 } catch (err) {
-                    if (abort.signal.aborted) return false;
+                    if (abort.signal.aborted) return null;
                     const code = err instanceof ResearchApiError ? err.code : "unknown";
-                    if (code === "rate_limited" && attempt < MAX_RATE_LIMIT_WAITS) {
+                    if (code === "rate_limited" && tries < MAX_RATE_LIMIT_WAITS) {
                         const waitMs = (err as ResearchApiError).retryAfterMs ?? 15_000;
                         setBatchMessage(`Paused for the rate limit. Resuming in about ${Math.ceil(waitMs / 1000)} seconds…`);
                         await abortableDelay(waitMs, abort.signal);
-                        if (abort.signal.aborted) return false;
-                        setBatchMessage(null);
+                        if (!abort.signal.aborted) setBatchMessage(null);
                         continue;
                     }
                     if (BATCH_STOP_CODES.has(code)) {
+                        stopped = true;
                         setBatchMessage(`Batch stopped: ${describeError(err)}`);
-                        return false;
+                    } else {
+                        onError(describeError(err));
                     }
-                    setBS((prev) => ({ ...prev, [i]: { status: "error", error: describeError(err) } }));
-                    return true;
+                    return null;
                 }
             }
+            return null;
+        };
+        const failRows = (rows: number[]) => (error: string) =>
+            setBS((prev) => ({ ...prev, ...Object.fromEntries(rows.map((i) => [i, { status: "error" as const, error }])) }));
+
+        /** NDA: read the whole file first, then match related rows together. */
+        const matchTogether = async () => {
+            let batches = canContinue ? csvBatches : [];
+            if (batches.length === 0) {
+                setBatchMessage("Reading the whole file to see which rows belong together…");
+                const plan = await attempt(() => planRows(rowsToRun, abort.signal), failRows(rowsToRun));
+                if (!plan) return;
+                setBatchMessage(null);
+                batches = plan;
+                setCsvBatches(plan);
+            }
+            const wanted = new Set(rowsToRun);
+            const queue = batches
+                .map((batch) => ({ ...batch, rows: batch.rows.filter((r) => wanted.has(r.row)) }))
+                .filter((batch) => batch.rows.length > 0);
+            const worker = async () => {
+                for (let batch = queue.shift(); batch && !stopped && !abort.signal.aborted; batch = queue.shift()) {
+                    const current = batch;
+                    const done = await attempt(
+                        () => matchRows(current, abort.signal),
+                        failRows(current.rows.map((r) => r.row)),
+                    );
+                    if (done) setBS((prev) => ({ ...prev, ...done }));
+                }
+            };
+            await Promise.all(Array.from({ length: PARALLEL_BATCHES }, worker));
         };
 
         try {
-            for (const i of rowsToRun) {
-                if (!(await processRow(i))) break;
+            if (source === "nda") {
+                await matchTogether();
+            } else {
+                for (const i of rowsToRun) {
+                    const result = await attempt(() => searchRow(source, csvRows[i], abort.signal), failRows([i]));
+                    if (stopped || abort.signal.aborted) break;
+                    if (!result) continue;
+                    setBS((prev) => ({ ...prev, [i]: result }));
+                    if (i === 0 && (result.omapResults ?? result.rdocResults ?? []).length > 0)
+                        setExpandedRows((prev) => new Set([...prev, i]));
+                }
             }
         } finally {
             // Rows that were never reached go back to idle. After Clear or a new
@@ -941,7 +1114,7 @@ export default function Rosetta({
         const existing = currentBS[i]?.rawResults ?? [];
         const exclude = existing.map((r) => r.name);
         try {
-            const data = await runNdaSearch(row, exclude, signal);
+            const data = await runNdaSearch(rowSearchText(i), exclude, signal);
             setBS((prev) => ({
                 ...prev,
                 [i]: { status: "done", rawResults: [...existing, ...data.results], searchTerms: prev[i]?.searchTerms ?? data.searchTerms },
@@ -966,7 +1139,7 @@ export default function Rosetta({
         setBS((prev) => ({ ...prev, [i]: { status: "loading" } }));
         setExpandedRows((prev) => new Set([...prev, i]));
         try {
-            const result = await searchRow(mode, row, signal);
+            const result = await searchRow(mode, mode === "nda" ? rowSearchText(i) : row, signal);
             setBS((prev) => ({ ...prev, [i]: result }));
         } catch (err) {
             if (signal.aborted) return;
@@ -1281,8 +1454,9 @@ export default function Rosetta({
                                 Drop a CSV file here or click to upload
                             </p>
                             <p className="text-sm text-gray-500 mt-1">
-                                Single column, one variable description per row.
-                                Max 100 rows.
+                                One variable per row, up to 100 rows. A single column of descriptions
+                                works. For better matches, add a header row with description,
+                                name and values columns, or use a REDCap data dictionary.
                             </p>
                             <input
                                 ref={fileInputRef}
@@ -1315,6 +1489,9 @@ export default function Rosetta({
                                         onClick={() => {
                                             discardBatch();
                                             setCsvRows([]);
+        setCsvDetails([]);
+        setCsvBatches([]);
+        setStructureDrafts({});
                                             setNdaBatchState({});
                                             setOmapBatchState({});
                                             setRdocBatchState({});
@@ -1377,12 +1554,19 @@ export default function Rosetta({
                                 </p>
                             )}
 
+                            <datalist id="rosetta-structures">
+                                {databaseStructures.map((name) => (
+                                    <option key={name} value={name} />
+                                ))}
+                            </datalist>
+
                             {/* Accordion rows */}
                             <div className="border border-gray-200 rounded-lg overflow-hidden">
                                 {(() => {
                                     const nodes: React.ReactNode[] = [];
                                     let lastGroupKey: string | undefined;
-                                    csvRows.forEach((row, i) => {
+                                    rowOrder.forEach((i) => {
+                                        const row = csvRows[i];
                                         const sel = sourceMode === "nda" ? selections[i] : undefined;
                                         const omapSel = sourceMode === "omap" ? omapSelections[i] : undefined;
                                         const rdocSel = sourceMode === "rdoc" ? rdocSelections[i] : undefined;
@@ -1392,9 +1576,59 @@ export default function Rosetta({
                                             ? omapSel?.domainId
                                             : rdocSel?.construct.domain;
                                         const groupLabel = groupKey ?? "Other";
+                                        const group = showGroups ? groupByRow.get(i) : undefined;
+                                        if (group && groupKeyOf(group) !== lastGroupKey) {
+                                            const key = groupKeyOf(group);
+                                            const count = csvBatches
+                                                .filter((b) => groupKeyOf(b) === key)
+                                                .reduce((total, b) => total + b.rows.length, 0);
+                                            const draft = (structureDrafts[key] ?? "").trim();
+                                            nodes.push(
+                                                <form
+                                                    key={`group-${key}-${i}`}
+                                                    className="px-4 py-2 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center gap-2"
+                                                    onSubmit={(e) => {
+                                                        e.preventDefault();
+                                                        if (/^\w{1,64}$/.test(draft)) void rematchGroup(key, draft);
+                                                    }}
+                                                >
+                                                    <span className="text-sm font-medium text-slate-700">{group.label}</span>
+                                                    {group.structures.map((name) => (
+                                                        <span
+                                                            key={name}
+                                                            className="text-xs font-mono px-2 py-0.5 bg-white text-slate-600 rounded border border-slate-200"
+                                                        >
+                                                            {name}
+                                                        </span>
+                                                    ))}
+                                                    <span className="text-xs text-gray-400">
+                                                        {count} row{count !== 1 ? "s" : ""}
+                                                    </span>
+                                                    <span className="ml-auto flex items-center gap-1.5">
+                                                        <input
+                                                            list="rosetta-structures"
+                                                            value={structureDrafts[key] ?? ""}
+                                                            onChange={(e) =>
+                                                                setStructureDrafts((prev) => ({ ...prev, [key]: e.target.value }))
+                                                            }
+                                                            placeholder="Use another structure"
+                                                            aria-label={`Structure for ${group.label}`}
+                                                            className="w-44 text-xs font-mono px-2 py-1 border border-gray-300 rounded"
+                                                        />
+                                                        <button
+                                                            type="submit"
+                                                            disabled={batchProcessing || session.locked || !/^\w{1,64}$/.test(draft)}
+                                                            className="text-xs px-2 py-1 border border-gray-300 rounded bg-white hover:bg-gray-50 disabled:opacity-40"
+                                                        >
+                                                            Match again
+                                                        </button>
+                                                    </span>
+                                                </form>,
+                                            );
+                                        }
                                         const hasSelection = sourceMode === "nda" ? !!sel : sourceMode === "omap" ? !!omapSel : !!rdocSel;
                                         // Insert a group header when a new group starts
-                                        if (hasSelection && groupKey !== lastGroupKey) {
+                                        if (!showGroups && hasSelection && groupKey !== lastGroupKey) {
                                             const countInGroup = csvRows.filter((_, j) =>
                                                 sourceMode === "nda"
                                                     ? selections[j]?.dataStructures[0] === groupKey
@@ -1416,7 +1650,10 @@ export default function Rosetta({
                                                 </div>,
                                             );
                                         }
-                                        lastGroupKey = hasSelection ? groupKey : undefined;
+                                        lastGroupKey = group ? groupKeyOf(group) : hasSelection && !showGroups ? groupKey : undefined;
+                                        const suggested = sourceMode === "nda" && !sel ? (allResultsOf(i)[0] as RosettaResult | undefined) : undefined;
+                                        const sharedElement = sel?.name ?? (isGoodFit(suggested) ? suggested.name : undefined);
+                                        const sharedWith = (sharedElement ? (usedBy.get(sharedElement) ?? []) : []).filter((j) => j !== i);
                                         const state = activeBatchState[i];
                                         const isExpanded = expandedRows.has(i);
                                         const allResults = sourceMode === "nda"
@@ -1469,6 +1706,22 @@ export default function Rosetta({
                                                     {state?.status ===
                                                         "done" && (
                                                         <span className="shrink-0 flex items-center gap-1.5">
+                                                            {sharedWith.length > 0 && (
+                                                                <span
+                                                                    className="text-xs px-2 py-0.5 rounded-full bg-amber-100 text-amber-800"
+                                                                    title={`Also matched to: ${sharedWith.map((j) => csvRows[j]).join("; ")}`}
+                                                                >
+                                                                    same as another row
+                                                                </span>
+                                                            )}
+                                                            {suggested && (
+                                                                <span
+                                                                    className={`text-xs font-mono px-2 py-0.5 rounded-full ${ndaConfidence(suggested).color}`}
+                                                                    title={`Suggested: ${ndaConfidence(suggested).label}. Not selected yet.`}
+                                                                >
+                                                                    {suggested.name}
+                                                                </span>
+                                                            )}
                                                             {selDisplayName && (
                                                                 <span className="text-xs font-medium px-2 py-0.5 rounded-full bg-green-100 text-green-700">
                                                                     ✓{" "}
@@ -1578,8 +1831,8 @@ export default function Rosetta({
                                                                                 setExpandedRows((prev) => {
                                                                                     const next = new Set(prev);
                                                                                     next.delete(i);
-                                                                                    const nextIdx = i + 1;
-                                                                                    if (nextIdx < csvRows.length && activeBatchState[nextIdx]?.status === "done")
+                                                                                    const nextIdx = rowOrder[rowOrder.indexOf(i) + 1];
+                                                                                    if (nextIdx !== undefined && activeBatchState[nextIdx]?.status === "done")
                                                                                         next.add(nextIdx);
                                                                                     return next;
                                                                                 });
@@ -1601,8 +1854,8 @@ export default function Rosetta({
                                                                                 setExpandedRows((prev) => {
                                                                                     const next = new Set(prev);
                                                                                     next.delete(i);
-                                                                                    const nextIdx = i + 1;
-                                                                                    if (nextIdx < csvRows.length && activeBatchState[nextIdx]?.status === "done")
+                                                                                    const nextIdx = rowOrder[rowOrder.indexOf(i) + 1];
+                                                                                    if (nextIdx !== undefined && activeBatchState[nextIdx]?.status === "done")
                                                                                         next.add(nextIdx);
                                                                                     return next;
                                                                                 });
@@ -1653,8 +1906,8 @@ export default function Rosetta({
                                                                                                     setExpandedRows((prev) => {
                                                                                                         const next = new Set(prev);
                                                                                                         next.delete(i);
-                                                                                                        const nextIdx = i + 1;
-                                                                                                        if (nextIdx < csvRows.length && activeBatchState[nextIdx]?.status === "done")
+                                                                                                        const nextIdx = rowOrder[rowOrder.indexOf(i) + 1];
+                                                                                                        if (nextIdx !== undefined && activeBatchState[nextIdx]?.status === "done")
                                                                                                             next.add(nextIdx);
                                                                                                         return next;
                                                                                                     });
@@ -1687,6 +1940,20 @@ export default function Rosetta({
                                             {csvRows.length} row{csvRows.length !== 1 ? "s" : ""} mapped
                                         </p>
                                         <div className="flex gap-2">
+                                            {acceptable.length > 0 && (
+                                                <button
+                                                    onClick={() =>
+                                                        setSelections((prev) => ({
+                                                            ...prev,
+                                                            ...Object.fromEntries(acceptable.map((i) => [i, allResultsOf(i)[0]])),
+                                                        }))
+                                                    }
+                                                    className="px-3 py-1.5 text-sm border border-green-300 text-green-700 rounded hover:bg-green-50"
+                                                    title="Selects the top match on every row marked Exact or Strong"
+                                                >
+                                                    Accept {acceptable.length} good match{acceptable.length !== 1 ? "es" : ""}
+                                                </button>
+                                            )}
                                             <button
                                                 disabled={Object.keys(sourceMode === "omap" ? omapSelections : sourceMode === "rdoc" ? rdocSelections : selections).length === 0}
                                                 onClick={exportCSV}
